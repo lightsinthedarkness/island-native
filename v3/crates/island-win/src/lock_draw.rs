@@ -344,9 +344,9 @@ pub fn draw_lock_screen_frame(
         color_rgba(12, 16, 12, veil_a),
     );
 
-    // 4. Center Monitor Glass region (`x: 25.0..48.0%, y: 23.8..45.2%`) with smoked dark-slate CRT backing
-    let crt = RectF::new(sw * 0.250, sh * 0.238, sw * 0.480, sh * 0.452);
-    fill_rounded_rect(rt, crt, 4.0, color_rgba(12, 18, 14, 0.86 * rev));
+    // 4. Center Monitor Glass region (`x: 25.21..48.07%, y: 24.07..45.56%`) flush inside green bezel
+    let crt = RectF::new(sw * 0.2521, sh * 0.2407, sw * 0.4807, sh * 0.4556);
+    fill_rounded_rect(rt, crt, 0.0, color_rgba(12, 18, 14, 0.92 * rev));
     let crt_cx = crt.mid_x();
     let crt_w = crt.width().max(160.0);
     let s = (crt.height() / 260.0).clamp(0.66, 1.12);

@@ -841,8 +841,18 @@ pub fn draw_desktop_notes_frame(
         v.accent_hex.as_str()
     };
     let tokens = v.theme.tokens();
-    let text_col = color_tuple(tokens.foreground, 0.97);
-    let sub_col = color_tuple(tokens.muted_foreground, 0.92);
+    let is_crt_card = is_vintage && !v.show_clean_toggle;
+    let text_col = if is_crt_card {
+        // Warm dark forest ink matching the hand-inked illustration & laptop display
+        color_rgba(22, 31, 22, 0.96)
+    } else {
+        color_tuple(tokens.foreground, 0.97)
+    };
+    let sub_col = if is_crt_card {
+        color_rgba(72, 89, 64, 0.92)
+    } else {
+        color_tuple(tokens.muted_foreground, 0.92)
+    };
     let op = if is_vintage {
         0.84
     } else if is_pixel {
@@ -850,7 +860,9 @@ pub fn draw_desktop_notes_frame(
     } else {
         (v.theme.widget_opacity + 0.04).clamp(0.80, 0.95)
     };
-    let rad = if is_vintage {
+    let rad = if is_crt_card {
+        0.0
+    } else if is_vintage {
         7.0
     } else if is_pixel {
         5.0
@@ -858,35 +870,64 @@ pub fn draw_desktop_notes_frame(
         v.theme.corner_radius.clamp(16.0, 24.0)
     };
 
-    let is_crt_card = is_vintage && !v.show_clean_toggle;
     let card = if is_crt_card {
-        RectF::new(4.0, 4.0, canvas_w - 4.0, canvas_h - 4.0)
+        // 100% edge-to-edge flush pane sitting cleanly inside the green monitor bezel (zero gaps!)
+        RectF::new(0.0, 0.0, canvas_w, canvas_h)
     } else {
         RectF::new(8.0, 8.0, canvas_w - 8.0, canvas_h - 8.0)
     };
     if is_crt_card {
-        // High-contrast smoked forest-obsidian monitor pane (stays crisp over the bright cream canvas)
-        fill_rounded_rect(rt, card, 5.0, color_rgba(14, 21, 15, 0.86));
-        stroke_rounded_rect(rt, card.inflate(-0.5, -0.5), 5.0, 1.0, color_hex(accent, 0.45));
-        // Subtle horizontal monitor scanline texture
-        let mut sy = card.top + 4.0;
-        while sy < card.bottom - 3.0 {
-            draw_line(rt, card.left + 3.0, sy, card.right - 3.0, sy, 0.55, color_rgba(167, 214, 152, 0.025), None);
-            sy += 4.0;
+        // Sunlit warm-cream studio app canvas harmonizing with the hand-inked monitor & laptop
+        fill_rounded_rect(rt, card, 0.0, color_rgba(244, 237, 212, 0.97));
+        // Sleek olive-parchment top toolbar matching the illustrated studio window chrome
+        fill_rounded_rect(
+            rt,
+            RectF::new(card.left, card.top, card.right, card.top + 35.0),
+            0.0,
+            color_rgba(222, 213, 181, 0.98),
+        );
+        // Subtle top bezel shadow so the glass sits recessed inside the physical green monitor frame
+        draw_line(rt, card.left, card.top + 0.5, card.right, card.top + 0.5, 1.5, color_rgba(32, 46, 28, 0.42), None);
+        // Crisp 1px vertical pane splitter between PROGRAM (left) and DOKUMEN (right)
+        if v.category == DesktopNoteCategory::Apps {
+            draw_line(
+                rt,
+                card.right - 0.5,
+                card.top,
+                card.right - 0.5,
+                card.bottom,
+                1.0,
+                color_rgba(74, 92, 62, 0.42),
+                None,
+            );
+        } else {
+            draw_line(
+                rt,
+                card.left + 0.5,
+                card.top,
+                card.left + 0.5,
+                card.bottom,
+                1.0,
+                color_rgba(255, 252, 238, 0.55),
+                None,
+            );
         }
+        // Soft sunlit warm screen glaze across the bottom
+        draw_line(rt, card.left, card.bottom - 0.5, card.right, card.bottom - 0.5, 1.0, color_rgba(44, 62, 36, 0.28), None);
     } else {
         // Soft ambient shadow cast onto the studio backdrop
         draw_soft_shadow(rt, card, rad, if is_diegetic { 0.44 } else { 0.46 * op });
         fill_rounded_rect(rt, card, rad, color_hex(&v.theme.surface_hex, if is_vintage { 0.86 } else { op }));
     }
 
+    let hdr_b = if is_crt_card { card.top + 35.0 } else { card.top + 40.0 };
     if is_diegetic {
         // Sleek accent top bar
         fill_rounded_rect(
             rt,
-            RectF::new(card.left + 12.0, card.top + 1.0, card.left + 58.0, card.top + 3.0),
+            RectF::new(card.left + 12.0, card.top + if is_crt_card { 2.0 } else { 1.0 }, card.left + 58.0, card.top + if is_crt_card { 4.0 } else { 3.0 }),
             1.5,
-            color_hex(accent, 0.90),
+            color_hex(accent, 0.94),
         );
         if is_vintage && !is_crt_card {
             stroke_rounded_rect(
@@ -957,15 +998,15 @@ pub fn draw_desktop_notes_frame(
         // Crisp hairline header divider
         draw_line(
             rt,
-            card.left + 12.0,
-            card.top + 38.0,
-            card.right - 12.0,
-            card.top + 38.0,
+            if is_crt_card { card.left + 8.0 } else { card.left + 12.0 },
+            hdr_b,
+            if is_crt_card { card.right - 8.0 } else { card.right - 12.0 },
+            hdr_b,
             0.85,
-            color_hex(accent, 0.24),
+            if is_crt_card { color_rgba(62, 78, 54, 0.34) } else { color_hex(accent, 0.24) },
             None,
         );
-        if is_vintage {
+        if is_vintage && !is_crt_card {
             draw_line(
                 rt,
                 card.left + 12.0,
@@ -994,39 +1035,41 @@ pub fn draw_desktop_notes_frame(
     }
 
     // Header row (draggable)
-    let hdr_b = card.top + 40.0;
     hits.drag_header = RectF::new(card.left, card.top, card.right - 64.0, hdr_b);
 
     // Crisp 24×24 CPUI-style vector category icon in header
-    let compact_hdr = card.width() < 210.0;
+    let compact_hdr = card.width() < 224.0;
     let hdr_icon = match v.category {
         DesktopNoteCategory::Apps => VectorIcon::AppGrid,
         DesktopNoteCategory::Folders => VectorIcon::Folder,
         _ => VectorIcon::FileText,
     };
+    let hdr_ico_y = card.top + if is_crt_card { 11.5 } else { 14.0 };
     let hdr_ico_r = if compact_hdr {
-        RectF::new(card.left + 8.0, card.top + 14.0, card.left + 21.0, card.top + 27.0)
+        RectF::new(card.left + 8.0, hdr_ico_y, card.left + 21.0, hdr_ico_y + 13.0)
     } else {
-        RectF::new(card.left + 11.0, card.top + 13.0, card.left + 26.0, card.top + 28.0)
+        RectF::new(card.left + 11.0, hdr_ico_y - 1.0, card.left + 26.0, hdr_ico_y + 14.0)
     };
     draw_vector_icon(rt, ctx, hdr_icon, hdr_ico_r, color_hex(accent, 0.98), 1.15);
 
     let filtered = filter_desktop_notes(&v.items, v.category);
+    let hdr_top = card.top + if is_crt_card { 7.0 } else { 9.0 };
+    let hdr_bot = hdr_top + 22.0;
     let (title_r, title_sz, badge_r, ref_r, col_r) = if compact_hdr {
         (
-            RectF::new(card.left + 24.0, card.top + 9.0, card.right - 71.0, card.top + 33.0),
+            RectF::new(card.left + 24.0, hdr_top, card.right - 71.0, hdr_bot),
             10.2,
-            RectF::new(card.right - 70.0, card.top + 12.0, card.right - 47.0, card.top + 29.0),
-            RectF::new(card.right - 44.0, card.top + 10.0, card.right - 26.0, card.top + 31.0),
-            RectF::new(card.right - 24.0, card.top + 10.0, card.right - 6.0, card.top + 31.0),
+            RectF::new(card.right - 70.0, hdr_top + 2.5, card.right - 47.0, hdr_bot - 2.5),
+            RectF::new(card.right - 44.0, hdr_top + 1.0, card.right - 26.0, hdr_bot - 1.0),
+            RectF::new(card.right - 24.0, hdr_top + 1.0, card.right - 6.0, hdr_bot - 1.0),
         )
     } else {
         (
-            RectF::new(card.left + 30.0, card.top + 9.0, card.right - 94.0, card.top + 33.0),
+            RectF::new(card.left + 30.0, hdr_top, card.right - 94.0, hdr_bot),
             11.2,
-            RectF::new(card.right - 92.0, card.top + 12.0, card.right - 60.0, card.top + 29.0),
-            RectF::new(card.right - 56.0, card.top + 9.0, card.right - 34.0, card.top + 32.0),
-            RectF::new(card.right - 30.0, card.top + 9.0, card.right - 8.0, card.top + 32.0),
+            RectF::new(card.right - 92.0, hdr_top + 2.5, card.right - 60.0, hdr_bot - 2.5),
+            RectF::new(card.right - 56.0, hdr_top, card.right - 34.0, hdr_bot),
+            RectF::new(card.right - 30.0, hdr_top, card.right - 8.0, hdr_bot),
         )
     };
     hits.drag_header = RectF::new(card.left, card.top, ref_r.left - 2.0, hdr_b);
@@ -1037,7 +1080,7 @@ pub fn draw_desktop_notes_frame(
         rt,
         badge_r,
         if is_diegetic { 3.5 } else { 8.5 },
-        color_hex(accent, 0.18),
+        color_hex(accent, if is_crt_card { 0.16 } else { 0.18 }),
     );
     ctx.draw_text(
         rt,
@@ -1054,7 +1097,9 @@ pub fn draw_desktop_notes_frame(
     hits.refresh_btn = ref_r;
     hits.collapse_btn = col_r;
     let btn_rad = if is_diegetic { 4.0 } else { 7.0 };
-    let subtle_fill = if is_vintage {
+    let subtle_fill = if is_crt_card {
+        color_rgba(40, 56, 36, 0.09)
+    } else if is_vintage {
         color_rgba(255, 224, 182, 0.085)
     } else {
         color_tuple(tokens.muted, 0.55)
@@ -1082,8 +1127,8 @@ pub fn draw_desktop_notes_frame(
     let cur_page = v.page.min(total_pages.saturating_sub(1));
     let start = cur_page * page_size;
 
-    let list_top = hdr_b + if is_vintage { 3.0 } else { 6.0 };
-    let foot_y = card.bottom - if is_vintage { 33.0 } else { 38.0 };
+    let list_top = hdr_b + if is_crt_card { 3.0 } else if is_vintage { 3.0 } else { 6.0 };
+    let foot_y = card.bottom - if is_crt_card { 28.0 } else if is_vintage { 33.0 } else { 38.0 };
     let avail_h = (foot_y - list_top - 3.0).max(40.0);
     let row_h = if is_vintage {
         (avail_h / page_size as f32).clamp(23.0, 38.0)
@@ -1127,7 +1172,9 @@ pub fn draw_desktop_notes_frame(
                     rt,
                     row_r,
                     row_rad,
-                    if is_vintage {
+                    if is_crt_card {
+                        color_rgba(58, 76, 48, 0.065)
+                    } else if is_vintage {
                         color_rgba(255, 228, 192, 0.042)
                     } else if is_pixel {
                         color_rgba(255, 255, 255, 0.032)
@@ -1165,6 +1212,8 @@ pub fn draw_desktop_notes_frame(
                 if is_diegetic { 3.5 } else { 5.5 },
                 if is_hovered {
                     color_hex(accent, 0.24)
+                } else if is_crt_card {
+                    color_rgba(44, 62, 38, 0.11)
                 } else if is_vintage {
                     color_rgba(255, 224, 182, 0.09)
                 } else {
@@ -1225,8 +1274,8 @@ pub fn draw_desktop_notes_frame(
     );
 
     let compact_foot = card.width() < 230.0;
-    let btn_top = foot_y + if is_vintage { 5.0 } else { 7.0 };
-    let btn_bot = btn_top + 23.0;
+    let btn_top = foot_y + if is_crt_card { 3.0 } else if is_vintage { 5.0 } else { 7.0 };
+    let btn_bot = btn_top + if is_crt_card { 21.0 } else { 23.0 };
     let (prev_r, next_r) = if compact_foot {
         (
             RectF::new(card.left + 8.0, btn_top, card.left + 28.0, btn_bot),

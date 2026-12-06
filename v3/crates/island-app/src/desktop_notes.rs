@@ -77,16 +77,15 @@ impl CardSlot {
 
     fn size_dip(self, screen_w: i32, screen_h: i32, is_vintage: bool) -> (u32, u32, usize) {
         if is_vintage {
+            // Exact inner glass rect of the center monitor (`x: 25.21..48.07%, y: 24.07..45.56%`)
+            let total_mon_w = (screen_w as f32 * 0.2286).round().clamp(320.0, 452.0) as u32;
+            let mon_h = (screen_h as f32 * 0.2148).round().clamp(178.0, 240.0) as u32;
+            let half_w = total_mon_w / 2;
             match self {
-                // Sized proportionally to sit side-by-side cleanly INSIDE the center pitch-black monitor
-                // (`x: 25.0..48.0%, y: 23.8..45.2%`) across both 100% and 125% DPI!
-                Self::Apps | Self::Docs => {
-                    let w = (screen_w as f32 * 0.111).round().clamp(158.0, 218.0) as u32;
-                    let h = (screen_h as f32 * 0.208).round().clamp(174.0, 228.0) as u32;
-                    (w, h, 4)
-                }
-                // Compact dark forest-ink card tucked cleanly on the upper-left sunset Venetian blinds
-                // (`x: 0.8..13.0%, y: 2.2..25.6%`) with zero overlap on Psyduck, Mew, or the sleeping cats!
+                // Edge-to-edge flush split panes filling 100% of the monitor glass with 0px gap!
+                Self::Apps => (half_w, mon_h, 4),
+                Self::Docs => (total_mon_w - half_w, mon_h, 4),
+                // Compact dark olive-ink card tucked cleanly on the upper-left sunset Venetian blinds
                 Self::Folders => {
                     let w = (screen_w as f32 * 0.120).round().clamp(178.0, 234.0) as u32;
                     let h = (screen_h as f32 * 0.228).round().clamp(188.0, 248.0) as u32;
@@ -103,17 +102,16 @@ impl CardSlot {
 
     fn default_pos_dip(self, screen_w: i32, screen_h: i32, is_vintage: bool) -> (i32, i32) {
         if is_vintage {
-            // Hand-inked Lo-Fi Green & Sunset Desk:
-            // PROGRAM & DOKUMEN live side-by-side inside the center black monitor (`x: 25.0..48.0%, y: 23.8..45.2%`);
-            // FOLDER & ARSIP sits cleanly on the upper-left sunset blinds (`x: 0.8..13.0%, y: 2.2..25.6%`).
-            let (card_w, _, _) = Self::Apps.size_dip(screen_w, screen_h, true);
-            let mon_x = (screen_w as f32 * 0.252).round() as i32;
-            let mon_y = (screen_h as f32 * 0.241).round() as i32;
+            // Exact inner glass origin of the center monitor (`x: 25.21%, y: 24.07%`)
+            // so PROGRAM & DOKUMEN touch edge-to-edge and fit flush inside the green monitor bezel!
+            let (apps_w, _, _) = Self::Apps.size_dip(screen_w, screen_h, true);
+            let mon_x = (screen_w as f32 * 0.2521).round() as i32;
+            let mon_y = (screen_h as f32 * 0.2407).round() as i32;
             let blind_x = (screen_w as f32 * 0.008).round().max(8.0) as i32;
             let blind_y = (screen_h as f32 * 0.024).round().max(18.0) as i32;
             match self {
                 Self::Apps => (mon_x, mon_y),
-                Self::Docs => (mon_x + card_w as i32 + 5, mon_y),
+                Self::Docs => (mon_x + apps_w as i32, mon_y),
                 Self::Folders => (blind_x, blind_y),
             }
         } else {
@@ -572,8 +570,8 @@ impl SingleNoteCard {
             self.view.accent_hex = settings.accent_hex.clone();
             self.view.card_accent_hex = if theme.id.eq_ignore_ascii_case("retro-vintage") {
                 match self.slot {
-                    CardSlot::Apps => "#8FD6A4".into(),
-                    CardSlot::Docs => "#E8834B".into(),
+                    CardSlot::Apps => "#286B3E".into(),
+                    CardSlot::Docs => "#C85428".into(),
                     CardSlot::Folders => "#B8CE84".into(),
                 }
             } else {
