@@ -5,7 +5,7 @@
   { "id": "m1-edge-hittest", "milestone": "M1", "name": "Ultra-Top Edge wake/instant-tuck/click-through & Dock Ultra-Bottom Edge math", "passes": true },
   { "id": "m1-parsers", "milestone": "M1", "name": "Toast XML, TDLib filter, TelegramUIA ParseChatRow, LRC, WMO, CommandPalette math, ConsentStore, Power transitions, Bot expression", "passes": true },
   { "id": "m2-shell-d2d", "milestone": "M2", "name": "Layered window + software D2D DC target + UpdateLayeredWindow + DPI + single-instance + v2 coexistence check", "passes": true },
-  { "id": "m2-tray-hotkeys-taskbar", "milestone": "M2", "name": "Tray icon menu, hotkeys (Ctrl+Alt+T/Q/Space, no Ctrl+Alt+N), crash-safe TaskbarManager", "passes": true },
+  { "id": "m2-tray-hotkeys-taskbar", "milestone": "M2", "name": "Tray icon menu, hotkeys (Ctrl+Alt+T/Q/Space/L), crash-safe TaskbarManager", "passes": true },
   { "id": "m2-notch-core-ui", "milestone": "M2", "name": "macOS Dynamic Island Tucked/Idle/HoverPeek + --render-test PNGs + idle WS <= 25 MB", "passes": true },
   { "id": "m3-notch-surfaces", "milestone": "M3", "name": "All Notch surfaces & 6 tabbed panels + PastelBot D2D + custom text field + >=20 PNGs verified", "passes": true },
   { "id": "m4-media-fft-lyrics", "milestone": "M4", "name": "SMTC MediaService (timeline/seek/art) + lazy WASAPI FFT (12 bands) + LyricsService (lrclib)", "passes": true },
@@ -15,5 +15,8 @@
   { "id": "m5-dock", "milestone": "M5", "name": "macOS Dock + gaussian magnification + DWM live preview + Ultra-Bottom Edge zero-delay click-through + context menu", "passes": true },
   { "id": "m6-tg-helper", "milestone": "M6", "name": "IslandNativeTg.exe TDLib helper loading tdjson.dll with existing td\\ session + JSON-line IPC", "passes": true },
   { "id": "m6-settings-login-ui", "milestone": "M6", "name": "Mica dark SettingsWindow (all sections/controls) + TdLoginWindow (QR + phone/code/password)", "passes": true },
-  { "id": "m7-deploy-verify", "milestone": "M7", "name": "deploy.ps1, HKCU Run migration, final memory benchmark (<40 MB idle), showcase-v3-rust.md", "passes": true }
+  { "id": "m7-deploy-verify", "milestone": "M7", "name": "deploy.ps1, HKCU Run migration, final memory benchmark (<40 MB idle), showcase-v3-rust.md", "passes": true },
+  { "id": "m8-multi-chat-inbox", "milestone": "M8", "name": "Bounded multi-chat unread queue (cap 20), burst preview merge, < 1/N > header nav, persistent Inbox Chat (cap 25)", "passes": true },
+  { "id": "m9-studio-lockscreen-intro", "milestone": "M9", "name": "Pure Rust Studio Lock Screen (Ctrl+Alt+L, 0 KB idle) + CRT Boot/Login Intro + phosphor oscilloscope + auto-lock", "passes": true },
+  { "id": "m10-lofi4-diegetic-desktop", "milestone": "M10", "name": "Lossless 1080p Desktop & Win11 Lock Screen sync (lofi4) + live Wall Calendar + Laptop Canvas + flush Split-Pane Monitor (PROGRAM|DOKUMEN) + 5 D2D animations", "passes": true }
 ]
