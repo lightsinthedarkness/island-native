@@ -727,8 +727,8 @@ pub fn apply_atelier_wallpaper(theme: &CustomTheme, cache_dir: &Path) -> Option<
         .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
         .collect();
     let out_path = if theme.id == "retro-vintage" {
-        // `lofi3` suffix invalidates previous wallpaper caches for the hand-inked green & sunset lo-fi desk.
-        cache_dir.join(format!("atelier-wp-{}-lofi3-{}x{}.png", safe_id, sw, sh))
+        // `lofi4` suffix invalidates previous wallpaper caches for the sunlit lo-fi desk with bright screens.
+        cache_dir.join(format!("atelier-wp-{}-lofi4-{}x{}.png", safe_id, sw, sh))
     } else {
         cache_dir.join(format!("atelier-wp-{}-{}x{}.png", safe_id, sw, sh))
     };

@@ -183,14 +183,14 @@ impl LockScreenController {
         let sw_c = screen.width_px.clamp(1280, 1920);
         let sh_c = screen.height_px.clamp(720, 1080);
         let mut bg_candidates = vec![
-            themes_dir.join(format!("atelier-wp-retro-vintage-lofi3-{}x{}.png", sw_c, sh_c)),
-            themes_dir.join("atelier-wp-retro-vintage-lofi3-1920x1080.png"),
+            themes_dir.join(format!("atelier-wp-retro-vintage-lofi4-{}x{}.png", sw_c, sh_c)),
+            themes_dir.join("atelier-wp-retro-vintage-lofi4-1920x1080.png"),
         ];
         if let Ok(rd) = std::fs::read_dir(&themes_dir) {
             for entry in rd.flatten() {
                 let p = entry.path();
                 if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-                    if name.starts_with("atelier-wp-retro-vintage-lofi3-") && name.ends_with(".png") {
+                    if name.starts_with("atelier-wp-retro-vintage-lofi4-") && name.ends_with(".png") {
                         bg_candidates.push(p);
                     }
                 }

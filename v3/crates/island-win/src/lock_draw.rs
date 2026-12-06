@@ -318,7 +318,7 @@ pub fn draw_lock_screen_frame(
         );
     });
 
-    // 2c. Live flip-clock glow inside the angled laptop screen (`x: 56.6..70.3%, y: 54.4..68.8%`)
+    // 2c. Crisp dark-ink live clock directly on the bright warm-cream laptop screen (`x: 56.6..70.3%, y: 54.4..68.8%`)
     let lap = RectF::new(sw * 0.568, sh * 0.556, sw * 0.701, sh * 0.680);
     ctx.draw_text(
         rt,
@@ -326,7 +326,7 @@ pub fn draw_lock_screen_frame(
         lap,
         (lap.height() * 0.44).clamp(24.0, 52.0),
         true,
-        color_rgba(238, 243, 223, 0.88 * rev),
+        color_rgba(20, 29, 21, 0.92 * rev),
         ALIGN_CENTER,
         true,
     );
@@ -335,7 +335,7 @@ pub fn draw_lock_screen_frame(
     let veil_a = if v.mode.is_boot_intro() {
         0.26 * rev
     } else {
-        0.18 * rev
+        0.16 * rev
     };
     fill_rounded_rect(
         rt,
@@ -344,8 +344,9 @@ pub fn draw_lock_screen_frame(
         color_rgba(12, 16, 12, veil_a),
     );
 
-    // 4. Center Pitch-Black Monitor Glass region (`x: 25.0..48.0%, y: 23.8..45.2%`)
+    // 4. Center Monitor Glass region (`x: 25.0..48.0%, y: 23.8..45.2%`) with smoked dark-slate CRT backing
     let crt = RectF::new(sw * 0.250, sh * 0.238, sw * 0.480, sh * 0.452);
+    fill_rounded_rect(rt, crt, 4.0, color_rgba(12, 18, 14, 0.86 * rev));
     let crt_cx = crt.mid_x();
     let crt_w = crt.width().max(160.0);
     let s = (crt.height() / 260.0).clamp(0.66, 1.12);

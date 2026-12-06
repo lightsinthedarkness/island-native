@@ -126,6 +126,11 @@ pub fn draw_wall_calendar_frame(
         rt.SetTransform(&mat_mul(rot, prev));
     }
 
+    // Archival olive-sage paper sheet so live date remains razor-sharp over the hanging sticky-note pad
+    let pad_r = RectF::new(w * 0.04, h * 0.03, w * 0.96, h * 0.97);
+    fill_rounded_rect(rt, pad_r, 4.0, color_rgba(154, 174, 110, 0.92 * a));
+    stroke_rounded_rect(rt, pad_r.inflate(-0.5, -0.5), 4.0, 1.0, color_rgba(24, 35, 21, 0.45 * a));
+
     // 1. Top Year (`2026`)
     let yr_sz = (h * 0.125).clamp(11.0, 22.0);
     let yr_r = RectF::new(w * 0.10, h * 0.05, w * 0.90, h * 0.22);
@@ -163,14 +168,11 @@ fn draw_lofi_laptop_widget_frame(
     v: &DesktopWidgetView,
 ) -> WidgetHitMap {
     let mut hits = WidgetHitMap::default();
-    let accent = if v.accent_hex.starts_with('#') {
-        v.accent_hex.as_str()
-    } else {
-        "#E8834B"
-    };
-    let cream = color_rgba(238, 243, 223, 0.98);
-    let sage = color_rgba(143, 214, 164, 0.94);
-    let muted = color_rgba(167, 186, 137, 0.82);
+    // Crisp hand-inked dark forest-charcoal typography directly on the bright warm-cream laptop screen!
+    let ink = color_rgba(20, 29, 21, 0.96);
+    let forest = color_rgba(38, 108, 62, 0.95);
+    let coral = color_rgba(204, 86, 40, 0.96);
+    let muted = color_rgba(52, 68, 50, 0.86);
 
     // Subtle +2.5° clockwise tilt matching the angled laptop lid in the illustration
     let mut prev = Matrix3x2::default();
@@ -190,22 +192,10 @@ fn draw_lofi_laptop_widget_frame(
     let inner = RectF::new(pad_x, pad_y, w - pad_x, h - pad_y);
     hits.drag_handle = RectF::new(0.0, 0.0, w, h * 0.52);
 
-    // Faint phosphor glow inside the matte-black laptop screen
-    ctx.fill_radial_ellipse(
-        rt,
-        w * 0.5,
-        h * 0.42,
-        w * 0.46,
-        h * 0.44,
-        color_rgba(143, 214, 164, 0.065),
-        color_rgba(232, 131, 75, 0.025),
-        color_rgba(0, 0, 0, 0.0),
-    );
-
     // Top-left live theme dot + Top-right weather/tiling micro-pill
     let dot_r = RectF::new(inner.left, inner.top, inner.left + 14.0, inner.top + 14.0);
     hits.theme_dot = dot_r;
-    fill_circle(rt, dot_r.mid_x(), dot_r.mid_y(), 3.2, color_hex(accent, 0.95));
+    fill_circle(rt, dot_r.mid_x(), dot_r.mid_y(), 3.2, coral);
 
     let pill_w = (inner.width() * 0.48).clamp(72.0, 110.0);
     let pill_r = RectF::new(inner.right - pill_w, inner.top - 1.0, inner.right, inner.top + 15.0);
@@ -217,25 +207,15 @@ fn draw_lofi_laptop_widget_frame(
     } else {
         "Float".into()
     };
-    fill_rounded_rect(rt, pill_r, 7.5, color_rgba(143, 214, 164, 0.12));
+    fill_rounded_rect(rt, pill_r, 7.5, color_rgba(24, 38, 26, 0.11));
     ctx.draw_text(rt, &pill_txt, pill_r, (h * 0.068).clamp(8.0, 10.0), true, muted, ALIGN_CENTER, true);
 
-    // Hero Bold Live Clock (`22:08` matching the original bold `12 15` laptop aesthetic!)
+    // Hero Bold Live Clock (`22:08`) in crisp ink on the glowing warm-cream laptop screen
     let clk_sz = (h * 0.36).clamp(34.0, 56.0);
     let clk_top = inner.top + (h * 0.11).clamp(11.0, 18.0);
     let clk_bot = clk_top + clk_sz * 1.08;
     let clk_r = RectF::new(inner.left, clk_top, inner.right, clk_bot);
-    ctx.draw_text(
-        rt,
-        &v.clock_text,
-        RectF::new(clk_r.left, clk_r.top + 1.5, clk_r.right, clk_r.bottom + 1.5),
-        clk_sz,
-        true,
-        color_rgba(0, 0, 0, 0.65),
-        ALIGN_CENTER,
-        true,
-    );
-    ctx.draw_text(rt, &v.clock_text, clk_r, clk_sz, true, cream, ALIGN_CENTER, true);
+    ctx.draw_text(rt, &v.clock_text, clk_r, clk_sz, true, ink, ALIGN_CENTER, true);
 
     // Compact Live CPU & RAM Dual Micro-Bars
     let cpu_frac = (v.hardware.cpu_load / 100.0).clamp(0.0, 1.0);
@@ -256,18 +236,18 @@ fn draw_lofi_laptop_widget_frame(
         cpu_lbl_r,
         stat_sz,
         true,
-        sage,
+        forest,
         ALIGN_LEFT,
         true,
     );
     let cpu_trk = RectF::new(inner.left, bar_top + 14.0, inner.left + half_w, bar_top + 18.5);
-    fill_rounded_rect(rt, cpu_trk, 2.2, color_rgba(143, 214, 164, 0.16));
+    fill_rounded_rect(rt, cpu_trk, 2.2, color_rgba(38, 108, 62, 0.18));
     let cpu_fill_w = (half_w * cpu_frac).max(4.0);
     fill_rounded_rect(
         rt,
         RectF::new(cpu_trk.left, cpu_trk.top, cpu_trk.left + cpu_fill_w, cpu_trk.bottom),
         2.2,
-        sage,
+        forest,
     );
 
     // Right bar: RAM
@@ -279,18 +259,18 @@ fn draw_lofi_laptop_widget_frame(
         ram_lbl_r,
         stat_sz,
         true,
-        color_hex(accent, 0.96),
+        coral,
         ALIGN_LEFT,
         true,
     );
     let ram_trk = RectF::new(ram_x, bar_top + 14.0, inner.right, bar_top + 18.5);
-    fill_rounded_rect(rt, ram_trk, 2.2, color_hex(accent, 0.18));
+    fill_rounded_rect(rt, ram_trk, 2.2, color_rgba(204, 86, 40, 0.18));
     let ram_fill_w = (half_w * ram_frac).max(4.0);
     fill_rounded_rect(
         rt,
         RectF::new(ram_trk.left, ram_trk.top, ram_trk.left + ram_fill_w, ram_trk.bottom),
         2.2,
-        color_hex(accent, 0.95),
+        coral,
     );
 
     // Optional bottom Now Playing 1-line strip
@@ -298,13 +278,13 @@ fn draw_lofi_laptop_widget_frame(
     if v.media.is_active && foot_top + 14.0 <= inner.bottom + 2.0 {
         let play_r = RectF::new(inner.right - 18.0, foot_top - 1.0, inner.right, foot_top + 15.0);
         hits.media_play_btn = play_r;
-        fill_rounded_rect(rt, play_r, 4.0, color_hex(accent, 0.22));
+        fill_rounded_rect(rt, play_r, 4.0, color_rgba(204, 86, 40, 0.18));
         draw_vector_icon(
             rt,
             ctx,
             if v.media.is_playing { VectorIcon::Pause } else { VectorIcon::Play },
             play_r.inflate(-3.5, -3.5),
-            color_hex(accent, 0.98),
+            coral,
             1.1,
         );
         let track = if v.media.title.trim().is_empty() {
@@ -885,9 +865,9 @@ pub fn draw_desktop_notes_frame(
         RectF::new(8.0, 8.0, canvas_w - 8.0, canvas_h - 8.0)
     };
     if is_crt_card {
-        // Translucent lo-fi matte forest-black monitor pane (blends seamlessly into center black monitor)
-        fill_rounded_rect(rt, card, 5.0, color_rgba(12, 18, 13, 0.56));
-        stroke_rounded_rect(rt, card.inflate(-0.5, -0.5), 5.0, 0.9, color_hex(accent, 0.34));
+        // High-contrast smoked forest-obsidian monitor pane (stays crisp over the bright cream canvas)
+        fill_rounded_rect(rt, card, 5.0, color_rgba(14, 21, 15, 0.86));
+        stroke_rounded_rect(rt, card.inflate(-0.5, -0.5), 5.0, 1.0, color_hex(accent, 0.45));
         // Subtle horizontal monitor scanline texture
         let mut sy = card.top + 4.0;
         while sy < card.bottom - 3.0 {
