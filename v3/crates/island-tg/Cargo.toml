@@ -1,0 +1,17 @@
+[package]
+name = "island-tg"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "IslandNativeTg"
+path = "src/main.rs"
+
+[dependencies]
+island-core = { path = "../island-core" }
+serde.workspace = true
+serde_json.workspace = true
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_System_LibraryLoader",
+] }

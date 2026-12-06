@@ -1,0 +1,15 @@
+[package]
+name = "island-app"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "IslandNativeV3"
+path = "src/main.rs"
+
+[dependencies]
+island-core = { path = "../island-core" }
+island-win = { path = "../island-win" }
+serde.workspace = true
+serde_json.workspace = true
+windows.workspace = true

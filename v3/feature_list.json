@@ -1,0 +1,19 @@
+[
+  { "id": "m0-scaffold", "milestone": "M0", "name": "Cargo workspace (GNU toolchain) + 4 crates + harness + measure-mem.ps1", "passes": true },
+  { "id": "m1-state-machine", "milestone": "M1", "name": "DynamicIslandStateMachine + SpringPhysics + AnimatedNotchGeometry", "passes": true },
+  { "id": "m1-settings-migration", "milestone": "M1", "name": "AppSettings full schema + v2-settings.json migration + round-trip", "passes": true },
+  { "id": "m1-edge-hittest", "milestone": "M1", "name": "Ultra-Top Edge wake/instant-tuck/click-through & Dock Ultra-Bottom Edge math", "passes": true },
+  { "id": "m1-parsers", "milestone": "M1", "name": "Toast XML, TDLib filter, TelegramUIA ParseChatRow, LRC, WMO, CommandPalette math, ConsentStore, Power transitions, Bot expression", "passes": true },
+  { "id": "m2-shell-d2d", "milestone": "M2", "name": "Layered window + software D2D DC target + UpdateLayeredWindow + DPI + single-instance + v2 coexistence check", "passes": true },
+  { "id": "m2-tray-hotkeys-taskbar", "milestone": "M2", "name": "Tray icon menu, hotkeys (Ctrl+Alt+T/Q/Space, no Ctrl+Alt+N), crash-safe TaskbarManager", "passes": true },
+  { "id": "m2-notch-core-ui", "milestone": "M2", "name": "macOS Dynamic Island Tucked/Idle/HoverPeek + --render-test PNGs + idle WS <= 25 MB", "passes": true },
+  { "id": "m3-notch-surfaces", "milestone": "M3", "name": "All Notch surfaces & 6 tabbed panels + PastelBot D2D + custom text field + >=20 PNGs verified", "passes": true },
+  { "id": "m4-media-fft-lyrics", "milestone": "M4", "name": "SMTC MediaService (timeline/seek/art) + lazy WASAPI FFT (12 bands) + LyricsService (lrclib)", "passes": true },
+  { "id": "m4-hud-hw-device-privacy", "milestone": "M4", "name": "SystemHudService (volume/brightness) + HardwareService (Win32/PDH) + DeviceAlertService (BT/power/wellness) + PrivacyMonitorService (ConsentStore/mic mute)", "passes": true },
+  { "id": "m4-notif-universal", "milestone": "M4", "name": "Universal Windows notifications (wpndatabase.db via winsqlite3.dll) + AUMID icons + quick reply", "passes": true },
+  { "id": "m4-shelf-share-weather-cmd-tray-pipe", "milestone": "M4", "name": "ShelfClipboardService, LocalShareService + QR, WeatherTodoService, CommandPaletteService, AgentPipeService, TrayPanelService (UIA), TelegramUiaService, SfxService", "passes": true },
+  { "id": "m5-dock", "milestone": "M5", "name": "macOS Dock + gaussian magnification + DWM live preview + Ultra-Bottom Edge zero-delay click-through + context menu", "passes": true },
+  { "id": "m6-tg-helper", "milestone": "M6", "name": "IslandNativeTg.exe TDLib helper loading tdjson.dll with existing td\\ session + JSON-line IPC", "passes": true },
+  { "id": "m6-settings-login-ui", "milestone": "M6", "name": "Mica dark SettingsWindow (all sections/controls) + TdLoginWindow (QR + phone/code/password)", "passes": true },
+  { "id": "m7-deploy-verify", "milestone": "M7", "name": "deploy.ps1, HKCU Run migration, final memory benchmark (<40 MB idle), showcase-v3-rust.md", "passes": true }
+]

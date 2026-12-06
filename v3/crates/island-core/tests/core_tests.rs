@@ -1,0 +1,1087 @@
+use island_core::bot::*;
+use island_core::command_palette::*;
+use island_core::fft::*;
+use island_core::geometry::*;
+use island_core::parsers::*;
+use island_core::settings::*;
+use island_core::spring::*;
+use island_core::state_machine::*;
+use serde_json::json;
+use std::collections::HashMap;
+use std::f64::consts::PI;
+
+// =========================================================================
+// 1. Ported 29 v2 Core & Edge Tests (Notch Ultra-Top + Dock Ultra-Bottom)
+// =========================================================================
+
+#[test]
+fn v2_parity_tucked_shape_and_click_through() {
+    let settings = AppSettings {
+        notch_auto_hide: true,
+        notch_visible: true,
+        ..AppSettings::default()
+    };
+    let mut sm = DynamicIslandStateMachine::default();
+    sm.tuck();
+    assert_eq!(sm.current_surface, IslandSurface::Tucked);
+    let shape = sm.compute_shape(&settings);
+    assert!((shape.width - 76.0).abs() < 0.01);
+    assert!((shape.height - 3.0).abs() < 0.01);
+    assert!((shape.radius - 1.5).abs() < 0.01);
+    assert!(!shape.show_split_pill);
+
+    // 100% click-through everywhere while tucked
+    let tucked_rect = RectF::new(222.0, 0.0, 298.0, 3.0);
+    assert!(!is_point_inside_island(260.0, 1.5, tucked_rect, RectF::EMPTY));
+    assert!(!is_point_inside_island(260.0, 0.0, tucked_rect, RectF::EMPTY));
+    assert!(!is_point_inside_island(260.0, 12.0, tucked_rect, RectF::EMPTY));
+
+    // Open hit-test works normally
+    let open_rect = RectF::new(137.0, 8.0, 383.0, 42.0);
+    assert!(is_point_inside_island(260.0, 26.0, open_rect, RectF::EMPTY));
+    assert!(!is_point_inside_island(10.0, 26.0, open_rect, RectF::EMPTY));
+}
+
+#[test]
+fn v2_parity_top_edge_wake_and_instant_cursor_away_tuck() {
+    assert!(should_wake_from_top_edge(960.0, 0.0, 0.0, 1920.0, false));
+    assert!(should_wake_from_top_edge(1080.0, 1.0, 0.0, 1920.0, false));
+    assert!(!should_wake_from_top_edge(960.0, 0.0, 0.0, 1920.0, true));
+    assert!(!should_wake_from_top_edge(960.0, 2.0, 0.0, 1920.0, false));
+    assert!(!should_wake_from_top_edge(960.0, 14.0, 0.0, 1920.0, false));
+    assert!(!should_wake_from_top_edge(1200.0, 0.0, 0.0, 1920.0, false));
+
+    let open_rect = RectF::new(137.0, 8.0, 383.0, 42.0);
+    assert!(!should_auto_tuck_on_cursor_away(
+        IslandSurface::Idle,
+        true,
+        false,
+        960.0,
+        25.0,
+        700.0,
+        open_rect,
+        RectF::EMPTY
+    ));
+    assert!(!should_auto_tuck_on_cursor_away(
+        IslandSurface::Idle,
+        true,
+        false,
+        960.0,
+        0.0,
+        700.0,
+        open_rect,
+        RectF::EMPTY
+    ));
+    assert!(should_auto_tuck_on_cursor_away(
+        IslandSurface::Idle,
+        true,
+        false,
+        960.0,
+        120.0,
+        700.0,
+        open_rect,
+        RectF::EMPTY
+    ));
+    assert!(should_auto_tuck_on_cursor_away(
+        IslandSurface::MediaPill,
+        true,
+        false,
+        400.0,
+        20.0,
+        700.0,
+        open_rect,
+        RectF::EMPTY
+    ));
+    assert!(!should_auto_tuck_on_cursor_away(
+        IslandSurface::NotifExpanded,
+        true,
+        false,
+        960.0,
+        300.0,
+        700.0,
+        open_rect,
+        RectF::EMPTY
+    ));
+    assert!(!should_auto_tuck_on_cursor_away(
+        IslandSurface::Idle,
+        true,
+        true,
+        960.0,
+        300.0,
+        700.0,
+        open_rect,
+        RectF::EMPTY
+    ));
+
+    // Smooth y glide: tucked -> 0, open floating -> 8, attached -> 0
+    assert!((compute_notch_top_y(3.0, NotchPlacementStyle::Floating) - 0.0).abs() < 0.01);
+    assert!((compute_notch_top_y(34.0, NotchPlacementStyle::Floating) - 8.0).abs() < 0.01);
+    assert!((compute_notch_top_y(34.0, NotchPlacementStyle::Attached) - 0.0).abs() < 0.01);
+}
+
+#[test]
+fn v2_parity_state_machine_untuck_and_auto_tuck_cycle() {
+    let settings = AppSettings::default();
+    let mut sm = DynamicIslandStateMachine::default();
+    sm.tuck();
+    let t0 = 1_000_000;
+    sm.untuck(t0);
+    assert_eq!(sm.current_surface, IslandSurface::Idle);
+    sm.tick(t0 + 4500, &settings, false);
+    assert_eq!(sm.current_surface, IslandSurface::Tucked);
+}
+
+#[test]
+fn v2_parity_dock_bottom_edge_and_zero_delay_auto_hide() {
+    assert!(should_wake_from_bottom_edge(960.0, 1080.0, 1080.0, 750.0, 420.0, false));
+    assert!(should_wake_from_bottom_edge(960.0, 1078.5, 1080.0, 750.0, 420.0, false));
+    assert!(!should_wake_from_bottom_edge(960.0, 1080.0, 1080.0, 750.0, 420.0, true));
+    assert!(!should_wake_from_bottom_edge(960.0, 1074.0, 1080.0, 750.0, 420.0, false));
+    assert!(!should_wake_from_bottom_edge(200.0, 1080.0, 1080.0, 750.0, 420.0, false));
+
+    let peek_hidden = compute_dock_auto_hide_target(DockBehaviorMode::Peek, false, 0.0, 76.0, 0);
+    assert!(peek_hidden.is_hidden);
+    assert!(peek_hidden.target_slide_dip >= 70.0);
+    assert!((peek_hidden.target_opacity - 0.32).abs() < 0.01);
+
+    let open = compute_dock_auto_hide_target(DockBehaviorMode::Peek, true, 0.0, 76.0, 0);
+    assert!(!open.is_hidden);
+    assert!(open.target_slide_dip.abs() < 0.01);
+    assert!((open.target_opacity - 1.0).abs() < 0.01);
+
+    // Magnification gaussian curve
+    let mag_center = compute_dock_magnification(500.0, Some(500.0));
+    let mag_near = compute_dock_magnification(570.0, Some(500.0));
+    let mag_far = compute_dock_magnification(900.0, Some(500.0));
+    assert!((mag_center - 1.45).abs() < 0.01);
+    assert!(mag_near > 1.2 && mag_near < 1.35);
+    assert!((mag_far - 1.0).abs() < 0.01);
+    assert!((compute_dock_magnification(500.0, None) - 1.0).abs() < 0.001);
+}
+
+// =========================================================================
+// 2. TDLib Message Filter Rules
+// =========================================================================
+
+#[test]
+fn tdlib_filters_outgoing_channel_stale_groups_bots_and_777000() {
+    let mut chats = HashMap::new();
+    chats.insert(
+        101,
+        KnownChat {
+            title: "Rina".into(),
+            is_private: true,
+        },
+    );
+    chats.insert(
+        -100202,
+        KnownChat {
+            title: "Dev Group".into(),
+            is_private: false,
+        },
+    );
+    chats.insert(
+        303,
+        KnownChat {
+            title: "NotifierBot".into(),
+            is_private: true,
+        },
+    );
+    let now = 1_700_000_000_i64;
+
+    // Valid private chat
+    let ok = json!({
+        "is_outgoing": false,
+        "chat_id": 101,
+        "is_channel_post": false,
+        "date": now - 10,
+        "content": { "@type": "messageText", "text": { "text": "halo bang" } }
+    });
+    let parsed = parse_tdlib_incoming_message(&ok, &chats, Some(now)).expect("should accept");
+    assert_eq!(parsed.sender, "Rina");
+    assert_eq!(parsed.message, "halo bang");
+    assert_eq!(parsed.chat_id, 101);
+
+    // Outgoing rejected
+    let outgoing = json!({
+        "is_outgoing": true, "chat_id": 101, "date": now,
+        "content": { "@type": "messageText", "text": { "text": "sent" } }
+    });
+    assert!(parse_tdlib_incoming_message(&outgoing, &chats, Some(now)).is_none());
+
+    // Channel post rejected
+    let chan = json!({
+        "is_outgoing": false, "chat_id": -100999, "is_channel_post": true, "date": now,
+        "contains_unread_mention": true,
+        "content": { "@type": "messageText", "text": { "text": "news" } }
+    });
+    assert!(parse_tdlib_incoming_message(&chan, &chats, Some(now)).is_none());
+
+    // Stale > 120s rejected
+    let stale = json!({
+        "is_outgoing": false, "chat_id": 101, "date": now - 180,
+        "content": { "@type": "messageText", "text": { "text": "old" } }
+    });
+    assert!(parse_tdlib_incoming_message(&stale, &chats, Some(now)).is_none());
+
+    // Group without mention rejected; group with mention accepted
+    let grp_no_mention = json!({
+        "is_outgoing": false, "chat_id": -100202, "date": now,
+        "contains_unread_mention": false,
+        "content": { "@type": "messageText", "text": { "text": "random chat" } }
+    });
+    assert!(parse_tdlib_incoming_message(&grp_no_mention, &chats, Some(now)).is_none());
+
+    let grp_mention = json!({
+        "is_outgoing": false, "chat_id": -100202, "date": now,
+        "contains_unread_mention": true,
+        "content": { "@type": "messagePhoto" }
+    });
+    let gm = parse_tdlib_incoming_message(&grp_mention, &chats, Some(now)).expect("mention ok");
+    assert_eq!(gm.message, "[Foto]");
+
+    // Unknown negative chat_id without mention rejected
+    let unknown_neg = json!({
+        "is_outgoing": false, "chat_id": -999999, "date": now,
+        "content": { "@type": "messageText", "text": { "text": "noise" } }
+    });
+    assert!(parse_tdlib_incoming_message(&unknown_neg, &chats, Some(now)).is_none());
+
+    // 777000 service chat rejected
+    let svc = json!({
+        "is_outgoing": false, "chat_id": 777000, "date": now,
+        "content": { "@type": "messageText", "text": { "text": "login code" } }
+    });
+    assert!(parse_tdlib_incoming_message(&svc, &chats, Some(now)).is_none());
+
+    // Bot chat rejected
+    let bot_msg = json!({
+        "is_outgoing": false, "chat_id": 303, "date": now,
+        "content": { "@type": "messageText", "text": { "text": "alert" } }
+    });
+    assert!(parse_tdlib_incoming_message(&bot_msg, &chats, Some(now)).is_none());
+}
+
+// =========================================================================
+// 3. Telegram UIA Chat Row & Timestamp Protection
+// =========================================================================
+
+#[test]
+fn telegram_uia_parse_chat_row_never_leaks_timestamp_minutes() {
+    let row = parse_telegram_chat_row("Chat, Rina, halo mabar yuk, 10:01, 1 new message")
+        .expect("row parsed");
+    assert_eq!(row.chat_name, "Rina");
+    assert_eq!(row.sender_name, "Rina");
+    assert_eq!(row.preview, "halo mabar yuk");
+    assert_eq!(row.unread_count, 1);
+
+    // Even when preview is missing and only timestamp exists, never return "01"
+    let only_ts = parse_telegram_chat_row("Chat, Budi, 22:01, 2 new messages").expect("parsed");
+    assert_eq!(only_ts.preview, "Pesan baru");
+    assert_ne!(only_ts.preview, "01");
+
+    // Group with sender prefix + Mentioned
+    let grp = parse_telegram_chat_row("Group, Squad, Andi: cek PR, Mentioned, 14:35, 3 new messages")
+        .expect("parsed");
+    assert_eq!(grp.sender_name, "Andi");
+    assert_eq!(grp.preview, "cek PR");
+    assert!(grp.has_mention);
+    assert!(qualifies_for_chat_banner(&grp.chat_name, &grp.chat_type, &grp.sender_name, grp.has_mention, true));
+    assert!(!qualifies_for_chat_banner(&grp.chat_name, &grp.chat_type, &grp.sender_name, false, true));
+
+    // Muted & bots rejected
+    let muted = parse_telegram_chat_row("Group, Promo, Muted, Halo, 09:00").expect("parsed");
+    assert!(muted.is_muted);
+    assert!(is_timestamp_token("10:01"));
+    assert!(is_timestamp_token("9:05 PM"));
+    assert!(is_timestamp_token("Yesterday"));
+    assert!(is_timestamp_token("05.12.2026"));
+    assert!(!is_timestamp_token("Halo: dunia"));
+}
+
+// =========================================================================
+// 4. Universal Windows Toast XML & FriendlyAppName
+// =========================================================================
+
+#[test]
+fn toast_xml_and_friendly_app_name() {
+    let xml = r#"<toast><visual><binding template="ToastGeneric"><text>Budi</text><text>Ayo &amp; lunch &lt;now&gt;</text></binding></visual></toast>"#;
+    let item = parse_toast_xml("42", "5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App", xml, 1234)
+        .expect("toast parsed");
+    assert_eq!(item.app_name, "WhatsApp");
+    assert_eq!(item.sender, "Budi");
+    assert_eq!(item.message, "Ayo & lunch <now>");
+    assert!(item.is_chat);
+
+    assert_eq!(friendly_app_name("Microsoft.SecHealthUI_8wekyb3d8bbwe!SecHealthUI"), "SecHealthUI");
+    assert_eq!(friendly_app_name("Windows.SystemToast.SecurityCenter"), "Windows Security");
+    assert_eq!(friendly_app_name("Brave.Q2QWMV4..."), "Brave");
+    assert_eq!(friendly_app_name("com.squirrel.Discord.Discord"), "Discord");
+    assert_eq!(friendly_app_name(""), "Windows");
+}
+
+// =========================================================================
+// 5. Command Palette & Math Evaluator
+// =========================================================================
+
+#[test]
+fn command_palette_math_and_commands() {
+    assert_eq!(try_evaluate_math("2 + 3 * 4"), Some("14".into()));
+    assert_eq!(try_evaluate_math("=(10 + 5) / 2"), Some("7.5".into()));
+    assert_eq!(try_evaluate_math("-5 + 12"), Some("7".into()));
+    assert_eq!(try_evaluate_math("10 / 0"), None);
+    assert_eq!(try_evaluate_math("hello"), None);
+    assert_eq!(try_evaluate_math("42"), None); // no operator
+
+    let apps = vec![DockAppItem {
+        display_name: "Brave Browser".into(),
+        exe_path: r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe".into(),
+        hwnd: 123,
+        is_running: true,
+        is_pinned: true,
+        is_foreground: false,
+    }];
+    let todo = evaluate_commands("todo beli kopi", &apps);
+    assert_eq!(todo[0].kind, CommandKind::AddTodo);
+    assert_eq!(todo[0].payload, "beli kopi");
+
+    let vol = evaluate_commands("vol 140%", &apps);
+    assert_eq!(vol[0].kind, CommandKind::SetVolume);
+    assert_eq!(vol[0].payload, "100");
+
+    let app_res = evaluate_commands("brave", &apps);
+    assert_eq!(app_res[0].kind, CommandKind::LaunchApp);
+    assert!(app_res[0].title.starts_with("Fokus:"));
+}
+
+// =========================================================================
+// 6. LRC Lyrics, WMO, Consent, Power, Bot, Springs, FFT, QR
+// =========================================================================
+
+#[test]
+fn lrc_wmo_consent_power_bot_and_springs() {
+    // LRC
+    let lrc = "[00:12.50] Baris dua\n[00:05.00] Baris satu\n[00:30.00] Baris tiga";
+    let lines = parse_lrc(lrc);
+    assert_eq!(lines.len(), 3);
+    assert_eq!(current_lyric_line(&lines, 4.0), "");
+    assert_eq!(current_lyric_line(&lines, 6.0), "Baris satu");
+    assert_eq!(current_lyric_line(&lines, 15.0), "Baris dua");
+
+    // WMO
+    assert_eq!(describe_wmo_code(0), "Cerah");
+    assert_eq!(describe_wmo_code(65), "Hujan Lebat");
+    assert_eq!(describe_wmo_code(95), "Badai Petir");
+
+    // ConsentStore
+    let entries = vec![
+        ConsentUsageEntry {
+            raw_key_name: "C:#Program Files#BraveSoftware#brave.exe".into(),
+            last_used_stop: 1330000000,
+        },
+        ConsentUsageEntry {
+            raw_key_name: "C:#Users#Admin#AppData#Local#Discord#Discord.exe".into(),
+            last_used_stop: 0,
+        },
+    ];
+    let (active, app) = evaluate_active_consent(&entries);
+    assert!(active);
+    assert_eq!(app, "Discord");
+
+    // Power transitions + hysteresis
+    let mut pm = PowerMonitorState::default();
+    assert!(pm.evaluate_transition(false, 60, true, 1000).is_none()); // baseline
+    let plugged = pm.evaluate_transition(true, 60, true, 2000).expect("plugged");
+    assert_eq!(plugged.kind, DeviceAlertKind::ChargerConnected);
+    let full = pm.evaluate_transition(true, 100, true, 3000).expect("full");
+    assert_eq!(full.kind, DeviceAlertKind::BatteryFull);
+    assert!(pm.evaluate_transition(true, 100, true, 4000).is_none()); // deduped
+    let unplugged = pm.evaluate_transition(false, 50, true, 5000).expect("unplugged");
+    assert_eq!(unplugged.kind, DeviceAlertKind::ChargerDisconnected);
+    let low = pm.evaluate_transition(false, 19, true, 6000).expect("low");
+    assert_eq!(low.kind, DeviceAlertKind::BatteryLow);
+
+    // Bot companion 5m sleep & 45m wellness
+    let mut bot = BotCompanionState::default();
+    assert!(!bot.update_tick(10.0, 0, true, true));
+    assert!(!bot.update_tick(310.0, 1000, true, true));
+    assert!(bot.is_sleeping);
+    assert!(!bot.update_tick(0.0, 2000, true, true));
+    assert!(!bot.is_sleeping);
+    assert!(bot.is_wake_waving(2500));
+
+    // Spring convergence to tucked 76x3
+    let mut geom = AnimatedNotchGeometry::default();
+    geom.set_target(76.0, 3.0, 1.5, NotchSpring::Dismiss, false);
+    let mut steps = 0;
+    while geom.step(0.016, 1.0) && steps < 200 {
+        steps += 1;
+    }
+    assert!(!geom.is_animating());
+    assert!((geom.width - 76.0).abs() < 0.01);
+    assert!((geom.height - 3.0).abs() < 0.01);
+    assert!((geom.radius - 1.5).abs() < 0.01);
+}
+
+#[test]
+fn fft_qr_and_settings_v2_migration_roundtrip() {
+    // FFT: 440Hz sine should yield non-zero bands in [0,1]; silence -> 0
+    let silence = vec![0.0_f64; 1024];
+    let sb = compute_fft_bands(&silence, 12);
+    assert_eq!(sb.len(), 12);
+    assert!(sb.iter().all(|&v| v == 0.0));
+
+    let sine: Vec<f64> = (0..1024)
+        .map(|i| (2.0 * PI * 20.0 * (i as f64) / 1024.0).sin())
+        .collect();
+    let bands = compute_fft_bands(&sine, 12);
+    assert!(bands.iter().any(|&v| v > 0.1));
+    assert!(bands.iter().all(|&v| (0.0..=1.0).contains(&v)));
+
+    // QR matrix
+    let (sz, bits) = build_qr_matrix("http://192.168.1.5:8765/file.zip").expect("qr ok");
+    assert!(sz >= 21);
+    assert_eq!(bits.len(), sz * sz);
+
+    // Settings migration from exact real v2-settings.json structure (integer enums!)
+    let tmp = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("settings_migration");
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let v2_path = tmp.join("v2-settings.json");
+    let v3_path = tmp.join("v3-settings.json");
+    let real_v2_json = r##"{
+      "VisualStyle": 0,
+      "NotchStyle": 0,
+      "AccentHex": "#60A5FA",
+      "NotchVisible": true,
+      "NotchAutoHide": true,
+      "DockVisible": true,
+      "BotOnlyIdle": false,
+      "BotMascot": 1,
+      "AudioFftEnabled": true,
+      "IphoneNotifCompactPhase": true,
+      "SplitLiveActivityEnabled": true,
+      "AutoHideFullscreen": true,
+      "DockWindowPreview": true,
+      "ReplaceTaskbar": true,
+      "DockBehavior": 2,
+      "StartWithWindows": true,
+      "LivingBotEnabled": true,
+      "WellnessReminderEnabled": true,
+      "DeviceAlertsEnabled": true,
+      "SfxEnabled": true,
+      "LyricsEnabled": true,
+      "NotifExpandSeconds": 4.2,
+      "NotifCompactSeconds": 4.5,
+      "SpringSpeed": 1,
+      "NotchOpacity": 0.96,
+      "DockPins": [
+        "C:\\WINDOWS\\explorer.exe",
+        "C:\\Program Files\\BraveSoftware\\Brave-Browser\\Application\\brave.exe"
+      ]
+    }"##;
+    std::fs::write(&v2_path, real_v2_json).unwrap();
+
+    let migrated = AppSettings::load_with_migration(&v3_path, Some(&v2_path), None);
+    assert_eq!(migrated.bot_mascot, BotMascotStyle::LavenderMusic);
+    assert_eq!(migrated.dock_behavior, DockBehaviorMode::Peek);
+    assert!(migrated.replace_taskbar);
+    assert_eq!(migrated.dock_pins.len(), 2);
+    assert!(v3_path.exists());
+
+    // Round-trip reload from v3-settings.json
+    let reloaded = AppSettings::load_with_migration(&v3_path, None, None);
+    assert_eq!(migrated, reloaded);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn state_machine_notif_compact_split_hud_alert_approval_and_panels() {
+    let settings = AppSettings::default();
+    let mut sm = DynamicIslandStateMachine::default();
+
+    // Media active + timer active -> split pill
+    sm.set_media_active(true);
+    assert_eq!(sm.current_surface, IslandSurface::MediaPill);
+    assert!(!sm.has_split_activity(&settings));
+    sm.set_timer_active(true);
+    assert!(sm.has_split_activity(&settings));
+
+    // Notification expanded -> compact -> dismiss
+    let n = NotificationItem {
+        id: "n1".into(),
+        app_name: "Telegram".into(),
+        primary_app_id: "Telegram".into(),
+        sender: "Rina".into(),
+        message: "Halo".into(),
+        timestamp_unix_ms: 1000,
+        is_chat: true,
+        accent_hex: "#38BDF8".into(),
+        chat_id: 101,
+    };
+    sm.push_notification(n, 10_000);
+    assert_eq!(sm.current_surface, IslandSurface::NotifExpanded);
+    let chat_shape = sm.compute_shape(&settings);
+    assert!((chat_shape.width - 440.0).abs() < 0.01);
+    assert!((chat_shape.height - 150.0).abs() < 0.01);
+
+    // After NotifExpandSeconds (4.2s) -> NotifCompact with split pill (since media is active)
+    sm.tick(14_500, &settings, false);
+    assert_eq!(sm.current_surface, IslandSurface::NotifCompact);
+    assert!(sm.has_split_activity(&settings));
+
+    // Hovering NotifCompact re-expands it
+    sm.set_hovered(true, 15_000);
+    assert_eq!(sm.current_surface, IslandSurface::NotifExpanded);
+    sm.set_hovered(false, 15_100);
+
+    // Dismiss returns to MediaPill
+    sm.dismiss_notification();
+    assert_eq!(sm.current_surface, IslandSurface::MediaPill);
+
+    // HUD auto-dismisses after 1.8s
+    sm.push_hud(
+        HudEvent {
+            kind: HudKind::Volume,
+            value: 65,
+            is_muted: false,
+            label: "Volume".into(),
+            timestamp_ms: 20_000,
+        },
+        20_000,
+    );
+    assert_eq!(sm.current_surface, IslandSurface::SystemHud);
+    sm.tick(22_000, &settings, false);
+    assert_eq!(sm.current_surface, IslandSurface::MediaPill);
+
+    // Agent approval overrides everything and cannot be tucked
+    sm.set_approval_pending(true);
+    assert_eq!(sm.current_surface, IslandSurface::AgentApproval);
+    sm.tuck();
+    assert_eq!(sm.current_surface, IslandSurface::AgentApproval);
+    sm.set_approval_pending(false);
+    assert_eq!(sm.current_surface, IslandSurface::MediaPill);
+
+    // Panel cycling across all 6 panels
+    sm.open_panel(1, 30_000);
+    assert_eq!(sm.current_surface, IslandSurface::MediaPanel);
+    sm.cycle_panel_mode(1, 30_100);
+    assert_eq!(sm.current_surface, IslandSurface::HardwarePanel);
+    sm.open_panel(6, 30_200);
+    assert_eq!(sm.current_surface, IslandSurface::TrayPanel);
+}
+
+#[test]
+fn agent_hook_packaged_app_tray_bounds_seek_and_real_v2_file_migration() {
+    let hook = parse_agent_hook_payload(
+        r#"{"hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{"command":"cargo test"},"cwd":"C:\\work"}"#,
+    );
+    assert_eq!(hook.event_name, "PermissionRequest");
+    assert_eq!(hook.tool_name, "Bash");
+    assert_eq!(hook.command_preview, "cargo test");
+    assert_eq!(hook.cwd, r"C:\work");
+
+    assert!(is_packaged_path(r"C:\Program Files\WindowsApps\Microsoft.WindowsTerminal_1.21.0.0_x64__8wekyb3d8bbwe\wt.exe"));
+    assert!(!is_packaged_path(r"C:\Windows\notepad.exe"));
+    assert_eq!(
+        parse_package_family_name("Microsoft.WindowsTerminal_1.21.0.0_x64__8wekyb3d8bbwe"),
+        Some("Microsoft.WindowsTerminal_8wekyb3d8bbwe".into())
+    );
+    assert!(is_valid_tray_tile_bounds(24, 24));
+    assert!(!is_valid_tray_tile_bounds(4, 24));
+    assert!((compute_seek_position_sec(150.0, 100.0, 200.0, 120.0) - 30.0).abs() < 0.01);
+
+    // If real v2-settings.json exists on this machine, verify lossless migration of a copy
+    if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+        let real_v2 = std::path::PathBuf::from(local_app)
+            .join("IslandNative")
+            .join("v2-settings.json");
+        if real_v2.exists() {
+            let tmp = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("real_v2_mig");
+            let _ = std::fs::remove_dir_all(&tmp);
+            std::fs::create_dir_all(&tmp).unwrap();
+            let v2_copy = tmp.join("v2-settings.json");
+            let v3_out = tmp.join("v3-settings.json");
+            std::fs::copy(&real_v2, &v2_copy).unwrap();
+            let s = AppSettings::load_with_migration(&v3_out, Some(&v2_copy), None);
+            assert!(s.notch_visible);
+            assert!(v3_out.exists());
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
+    }
+}
+
+#[test]
+fn bugfix_regression_notch_floating_top_edge_offcenter_wake_and_dock_anchor() {
+    // 1. Floating Notch top-edge dead zone fix: y=0..8 right above open pill must count as inside!
+    let floating_idle = RectF::new(172.0, 8.0, 368.0, 42.0);
+    assert!(is_point_inside_island(270.0, 0.0, floating_idle, RectF::EMPTY));
+    assert!(is_point_inside_island(270.0, 3.0, floating_idle, RectF::EMPTY));
+    assert!(is_point_inside_island(270.0, 20.0, floating_idle, RectF::EMPTY));
+    // Horizontally outside pill stays click-through even at y=0
+    assert!(!is_point_inside_island(40.0, 0.0, floating_idle, RectF::EMPTY));
+
+    // 2. Off-center top-edge wake (centerX + 115) & bot_only_idle (72px wide) must NEVER flicker-tuck while cursor stays at y<=2 inside ±120!
+    let win_left = 690.0; // canvas_w=540 centered on 1920 -> centerX = 960
+    let bot_only_pill = RectF::new(234.0, 8.0, 306.0, 42.0); // mid_x = 270 -> screen center = 960
+    assert!(should_wake_from_top_edge(1075.0, 0.0, 0.0, 1920.0, false));
+    assert!(!should_auto_tuck_on_cursor_away(
+        IslandSurface::Idle,
+        true,
+        false,
+        1075.0,
+        0.5,
+        win_left,
+        bot_only_pill,
+        RectF::EMPTY
+    ));
+    // Moving cursor downward below pill (y=60) STILL tucks at 0ms delay!
+    assert!(should_auto_tuck_on_cursor_away(
+        IslandSurface::Idle,
+        true,
+        false,
+        1075.0,
+        60.0,
+        win_left,
+        bot_only_pill,
+        RectF::EMPTY
+    ));
+    // Moving cursor horizontally outside ±120 at top edge ALSO tucks immediately!
+    assert!(should_auto_tuck_on_cursor_away(
+        IslandSurface::Idle,
+        true,
+        false,
+        1120.0,
+        0.5,
+        win_left,
+        bot_only_pill,
+        RectF::EMPTY
+    ));
+
+    // 3. Mid-animation effective_auto_tuck_pill prevents bounce-shut when opening 76x3 -> 196x34
+    let mid_anim_pill = RectF::new(232.0, 0.0, 308.0, 3.0);
+    let eff = effective_auto_tuck_pill(mid_anim_pill, 540.0, 196.0, 34.0, 8.0);
+    assert!(eff.left <= 172.01 && eff.right >= 367.99 && eff.bottom >= 41.99);
+    assert!(!should_auto_tuck_on_cursor_away(
+        IslandSurface::Idle,
+        true,
+        false,
+        1040.0,
+        25.0,
+        win_left,
+        eff,
+        RectF::EMPTY
+    ));
+
+    // 4. Dock ReplaceTaskbar bottom anchor: ignores stale rcWork when taskbar is hidden
+    let anchor_hidden_tb = resolve_dock_bottom_dip(1080.0, 1032.0, None, true);
+    assert!((anchor_hidden_tb - 1080.0).abs() < 0.01);
+    let anchor_visible_tb = resolve_dock_bottom_dip(1080.0, 1032.0, Some(1032.0), false);
+    assert!((anchor_visible_tb - 1032.0).abs() < 0.01);
+
+    // 5. Focus timer + active media triggers Split Live Activity pill
+    let settings = AppSettings::default();
+    let mut sm = DynamicIslandStateMachine::default();
+    sm.set_media_active(true);
+    sm.set_timer_active(true);
+    assert_eq!(sm.current_surface, IslandSurface::MediaPill);
+    assert!(sm.has_split_activity(&settings));
+}
+
+#[test]
+fn atelier_v4_tiling_themes_wallpaper_accent_and_launcher_search() {
+    use island_core::launcher_index::{search_launcher, IndexedApp, LauncherCategory};
+    use island_core::theme::{extract_vibrant_accent_hex, CustomTheme};
+    use island_core::tiling::{compute_tile_rects, should_auto_float, TileLayout};
+
+    // 1. Tiling WM layout geometry (BSP, Tall, Grid, Monocle)
+    let work = RectF::new(0.0, 0.0, 1920.0, 1080.0);
+    for layout in [
+        TileLayout::Bsp,
+        TileLayout::Tall,
+        TileLayout::Grid,
+        TileLayout::Monocle,
+    ] {
+        let rects = compute_tile_rects(layout, work, 4, 12.0, 10.0, 0.56);
+        assert_eq!(rects.len(), 4);
+        for r in &rects {
+            assert!(r.width() >= 100.0 && r.height() >= 100.0);
+            assert!(r.left >= 11.9 && r.top >= 11.9 && r.right <= 1908.1 && r.bottom <= 1068.1);
+        }
+    }
+    assert!(should_auto_float("IslandNativeV3", &[]));
+    assert!(should_auto_float("calc", &[]));
+    assert!(!should_auto_float("brave", &[]));
+    assert!(should_auto_float("obs64", &["obs64".into()]));
+
+    // 2. Dynamic Wallpaper Accent extraction (BGRA pixels: vibrant cyan #38BDF8 -> B=248, G=189, R=56)
+    let mut bgra = Vec::new();
+    for _ in 0..64 {
+        bgra.extend_from_slice(&[248, 189, 56, 255]);
+    }
+    let extracted = extract_vibrant_accent_hex(&bgra).expect("should extract cyan accent");
+    assert!(extracted.starts_with('#') && extracted.len() == 7);
+
+    // 3. JSON theme seeding & loading
+    let tmp = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("atelier_themes_test");
+    let _ = std::fs::remove_dir_all(&tmp);
+    let themes = CustomTheme::load_all_from_dir(&tmp);
+    assert!(themes.len() >= 4);
+    assert!(themes.iter().any(|t| t.id == "obsidian-atelier"));
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    // 4. Atelier Lens fuzzy search + math + shell prefix
+    let apps = vec![
+        IndexedApp {
+            name: "Visual Studio Code".into(),
+            target_path: "code.exe".into(),
+            subtitle: "Editor".into(),
+            icon_png: None,
+        },
+        IndexedApp {
+            name: "Brave Browser".into(),
+            target_path: "brave.exe".into(),
+            subtitle: "Browser".into(),
+            icon_png: None,
+        },
+    ];
+    let r_vsc = search_launcher("vsc", &apps, 0);
+    assert!(!r_vsc.is_empty() && r_vsc[0].title == "Visual Studio Code");
+
+    let r_math = search_launcher("24*8", &apps, 0);
+    assert!(!r_math.is_empty() && r_math[0].category == LauncherCategory::Math && r_math[0].payload == "192");
+
+    let r_sh = search_launcher("> ipconfig", &apps, 0);
+    assert!(!r_sh.is_empty() && r_sh[0].category == LauncherCategory::Shell && r_sh[0].payload == "ipconfig");
+
+    let r_color = search_launcher("color", &apps, 0);
+    assert!(r_color.iter().any(|e| e.payload == "sys:color_pick"));
+    let r_awake = search_launcher("awake", &apps, 0);
+    assert!(r_awake.iter().any(|e| e.payload == "sys:awake"));
+    let r_pin = search_launcher("pin", &apps, 0);
+    assert!(r_pin.iter().any(|e| e.payload == "sys:pin_top"));
+}
+
+#[test]
+fn desktop_notes_classify_filter_and_sort() {
+    use island_core::desktop_notes::{
+        classify_desktop_entry, filter_desktop_notes, sort_desktop_notes, DesktopNoteCategory,
+    };
+    use std::path::Path;
+
+    assert!(classify_desktop_entry(Path::new(r"C:\Users\Me\Desktop\desktop.ini"), false).is_none());
+    assert!(classify_desktop_entry(Path::new(r"C:\Users\Me\Desktop\~$temp.xlsx"), false).is_none());
+
+    let app = classify_desktop_entry(Path::new(r"C:\Users\Me\Desktop\Obsidian.lnk"), false).unwrap();
+    assert_eq!(app.name, "Obsidian");
+    assert_eq!(app.category, DesktopNoteCategory::Apps);
+    assert_eq!(app.ext_label, "APP");
+
+    let folder = classify_desktop_entry(Path::new(r"C:\Users\Me\Desktop\Kertas Kerja"), true).unwrap();
+    assert_eq!(folder.category, DesktopNoteCategory::Folders);
+    assert_eq!(folder.ext_label, "FOLDER");
+
+    let doc = classify_desktop_entry(Path::new(r"C:\Users\Me\Desktop\Laporan.pdf"), false).unwrap();
+    assert_eq!(doc.category, DesktopNoteCategory::Files);
+    assert_eq!(doc.ext_label, "PDF");
+
+    let mut list = vec![doc, folder, app];
+    sort_desktop_notes(&mut list);
+    assert_eq!(list[0].category, DesktopNoteCategory::Apps);
+    assert_eq!(list[1].category, DesktopNoteCategory::Folders);
+    assert_eq!(list[2].category, DesktopNoteCategory::Files);
+    assert_eq!(filter_desktop_notes(&list, DesktopNoteCategory::Apps).len(), 1);
+    assert_eq!(filter_desktop_notes(&list, DesktopNoteCategory::All).len(), 3);
+
+    // Regression: UTF-8 BOM in v3-settings.json must NEVER cause fallback to defaults/v2!
+    let tmp = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("bom_settings_test");
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let v3_bom = tmp.join("v3-settings.json");
+    std::fs::write(&v3_bom, "\u{FEFF}{\"ActiveThemeId\":\"pixel-lab\",\"TilingEnabled\":false}").unwrap();
+    let loaded = AppSettings::load_with_migration(&v3_bom, None, None);
+    assert_eq!(loaded.active_theme_id, "pixel-lab");
+    assert!(!loaded.tiling_enabled);
+    assert!(loaded.login_intro_enabled);
+    assert_eq!(loaded.auto_studio_lock_idle_sec, 0);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn multi_chat_notification_queue_merge_navigation_and_auto_advance() {
+    let settings = AppSettings::default();
+    let mut sm = DynamicIslandStateMachine::default();
+    sm.set_media_active(true);
+
+    let mk_chat = |id: &str, sender: &str, msg: &str, chat_id: i64| NotificationItem {
+        id: id.into(),
+        app_name: "Telegram".into(),
+        primary_app_id: "Telegram.TelegramDesktop".into(),
+        sender: sender.into(),
+        message: msg.into(),
+        timestamp_unix_ms: 10_000,
+        is_chat: true,
+        accent_hex: "#38BDF8".into(),
+        chat_id,
+    };
+
+    // 1. Burst of 3 distinct chats arrives rapidly — ZERO chats overwritten or dropped
+    assert!(sm.push_notification(mk_chat("td_101_1", "Rina", "Halo bang", 101), 10_000));
+    assert!(sm.push_notification(mk_chat("td_102_1", "Budi", "Cek PR ya", 102), 10_100));
+    assert!(sm.push_notification(mk_chat("td_103_1", "Sari", "Meeting jam 3", 103), 10_200));
+    assert_eq!(sm.current_surface, IslandSurface::NotifExpanded);
+    assert_eq!(sm.notif_queue_len(), 3);
+    assert_eq!(sm.notif_queue_pos(), 1);
+    assert_eq!(sm.active_notification.as_ref().unwrap().sender, "Rina");
+
+    // 2. Duplicate suppression within 3.5s window (Windows Toast numeric ID + TDLib firing together)
+    assert!(!sm.push_notification(mk_chat("4201", "Rina", "Halo bang", 0), 10_500));
+    assert_eq!(sm.notif_queue_len(), 3);
+    assert_eq!(sm.active_notif_burst_count(), 1);
+
+    // 3. Consecutive second message from SAME sender merges cleanly & increments burst count
+    assert!(sm.push_notification(mk_chat("td_101_2", "Rina", "Jadi makan siang?", 101), 11_000));
+    assert_eq!(sm.notif_queue_len(), 3);
+    assert_eq!(sm.active_notif_burst_count(), 2);
+    assert_eq!(
+        sm.active_notification.as_ref().unwrap().message,
+        "Halo bang\nJadi makan siang?"
+    );
+
+    // 4. Cycling next/prev navigates through all 3 queued chats cleanly
+    assert!(sm.next_notification(11_200));
+    assert_eq!(sm.notif_queue_pos(), 2);
+    assert_eq!(sm.active_notification.as_ref().unwrap().sender, "Budi");
+    assert!(sm.prev_notification(11_300));
+    assert_eq!(sm.notif_queue_pos(), 1);
+    assert_eq!(sm.active_notification.as_ref().unwrap().sender, "Rina");
+
+    // 5. While user is typing a reply, timer pauses and does NOT drop the chat
+    sm.tick(20_000, &settings, true);
+    assert_eq!(sm.notif_queue_len(), 3);
+    assert_eq!(sm.active_notification.as_ref().unwrap().sender, "Rina");
+
+    // 6. Auto-advance on timeout: Rina -> Budi -> Sari -> NotifCompact -> MediaPill
+    sm.tick(24_500, &settings, false);
+    assert_eq!(sm.current_surface, IslandSurface::NotifExpanded);
+    assert_eq!(sm.notif_queue_len(), 2);
+    assert_eq!(sm.active_notification.as_ref().unwrap().sender, "Budi");
+
+    sm.tick(29_000, &settings, false);
+    assert_eq!(sm.current_surface, IslandSurface::NotifExpanded);
+    assert_eq!(sm.notif_queue_len(), 1);
+    assert_eq!(sm.active_notification.as_ref().unwrap().sender, "Sari");
+
+    // On last item, timeout transitions to NotifCompact, then dismisses cleanly to MediaPill
+    sm.tick(33_500, &settings, false);
+    assert_eq!(sm.current_surface, IslandSurface::NotifCompact);
+    sm.tick(38_500, &settings, false);
+    assert_eq!(sm.current_surface, IslandSurface::MediaPill);
+    assert_eq!(sm.notif_queue_len(), 0);
+}
+
+#[test]
+fn tdlib_same_second_messages_have_unique_ids_and_media_captions() {
+    let mut chats = HashMap::new();
+    chats.insert(
+        101,
+        KnownChat {
+            title: "Rina".into(),
+            is_private: true,
+        },
+    );
+    let now = 1_700_000_000_i64;
+    let m1 = json!({
+        "id": 9001,
+        "is_outgoing": false,
+        "chat_id": 101,
+        "date": now,
+        "content": { "@type": "messageText", "text": { "text": "Pesan 1" } }
+    });
+    let m2 = json!({
+        "id": 9002,
+        "is_outgoing": false,
+        "chat_id": 101,
+        "date": now,
+        "content": {
+            "@type": "messagePhoto",
+            "caption": { "text": "Lampiran jadwal" }
+        }
+    });
+    let n1 = parse_tdlib_incoming_message(&m1, &chats, Some(now)).expect("m1");
+    let n2 = parse_tdlib_incoming_message(&m2, &chats, Some(now)).expect("m2");
+    assert_ne!(n1.id, n2.id);
+    assert_eq!(n2.message, "[Foto] Lampiran jadwal");
+}
+
+#[test]
+fn notification_edge_cases_approval_hud_same_source_identical_and_reopen() {
+    let settings = AppSettings::default();
+    let mut sm = DynamicIslandStateMachine::default();
+    sm.set_media_active(true);
+
+    let mk = |id: &str, sender: &str, msg: &str, chat_id: i64| NotificationItem {
+        id: id.into(),
+        app_name: "Telegram".into(),
+        primary_app_id: "Telegram.TelegramDesktop".into(),
+        sender: sender.into(),
+        message: msg.into(),
+        timestamp_unix_ms: 10_000,
+        is_chat: true,
+        accent_hex: "#38BDF8".into(),
+        chat_id,
+    };
+
+    // 1. Two identical consecutive TDLib messages with distinct IDs are BOTH accepted (burst_count == 2),
+    //    while cross-source Windows Toast duplicate within 3.5s is suppressed.
+    assert!(sm.push_notification(mk("td_101_1", "Rina", "[Foto]", 101), 10_000));
+    assert!(sm.push_notification(mk("td_101_2", "Rina", "[Foto]", 101), 10_400));
+    assert_eq!(sm.active_notif_burst_count(), 2);
+    assert!(!sm.push_notification(mk("42", "Rina", "[Foto]", 0), 10_900));
+    assert_eq!(sm.active_notif_burst_count(), 2);
+
+    // 2. Repeated set_approval_pending_at(false, ...) during NotifCompact must NEVER bounce or wipe!
+    //    (2nd message refreshed notif_entered_ms to 10_400, so 14_700 = 4.3s >= 4.2s)
+    sm.tick(14_700, &settings, false);
+    assert_eq!(sm.current_surface, IslandSurface::NotifCompact);
+    sm.set_approval_pending_at(false, 15_000);
+    assert_eq!(sm.current_surface, IslandSurface::NotifCompact);
+    assert_eq!(sm.notif_queue_len(), 1);
+
+    // 3. SystemHud interrupting NotifCompact recovers cleanly back to NotifCompact (no blank HUD deadlock!)
+    sm.push_hud(
+        HudEvent {
+            kind: HudKind::Volume,
+            value: 50,
+            is_muted: false,
+            label: "Volume".into(),
+            timestamp_ms: 15_200,
+        },
+        15_200,
+    );
+    assert_eq!(sm.current_surface, IslandSurface::SystemHud);
+    sm.tick(17_200, &settings, false);
+    assert_eq!(sm.current_surface, IslandSurface::NotifCompact);
+    assert!(sm.active_notification.is_some());
+
+    // 4. Real AgentApproval true -> false restores queued chat with fresh now_ms timer
+    sm.set_approval_pending_at(true, 17_500);
+    assert_eq!(sm.current_surface, IslandSurface::AgentApproval);
+    sm.set_approval_pending_at(false, 25_000);
+    assert_eq!(sm.current_surface, IslandSurface::NotifExpanded);
+    sm.tick(26_000, &settings, false);
+    assert_eq!(sm.current_surface, IslandSurface::NotifExpanded);
+
+    // 5. dismiss_all_notifications clears queue completely, and reopen_notification bypasses dedupe within 5s
+    sm.dismiss_all_notifications();
+    assert_eq!(sm.notif_queue_len(), 0);
+    assert_eq!(sm.current_surface, IslandSurface::MediaPill);
+    sm.reopen_notification(mk("td_101_2", "Rina", "[Foto]", 101), 26_500);
+    assert_eq!(sm.current_surface, IslandSurface::NotifExpanded);
+    assert_eq!(sm.notif_queue_len(), 1);
+}
+
+#[test]
+fn persistent_unread_inbox_archives_on_timeout_merges_and_reopens_cleanly() {
+    let settings = AppSettings::default();
+    let mut sm = DynamicIslandStateMachine::default();
+
+    let mk_chat = |id: &str, app: &str, sender: &str, msg: &str, chat_id: i64| NotificationItem {
+        id: id.into(),
+        app_name: app.into(),
+        primary_app_id: app.into(),
+        sender: sender.into(),
+        message: msg.into(),
+        timestamp_unix_ms: 10_000,
+        is_chat: true,
+        accent_hex: "#38BDF8".into(),
+        chat_id,
+    };
+
+    // Push 2 messages from Rina + 1 from Budi + 1 non-chat alert
+    assert!(sm.push_notification(mk_chat("td_1_1", "Telegram", "Rina", "Pesan 1", 1), 10_000));
+    assert!(sm.push_notification(mk_chat("td_1_2", "Telegram", "Rina", "Pesan 2", 1), 10_100));
+    assert!(sm.push_notification(mk_chat("wa_2_1", "WhatsApp", "Budi", "Halo", 0), 10_200));
+    assert!(sm.push_notification(
+        NotificationItem {
+            id: "sys_1".into(),
+            app_name: "Calendar".into(),
+            primary_app_id: "Calendar".into(),
+            sender: "Meeting".into(),
+            message: "10 menit lagi".into(),
+            timestamp_unix_ms: 10_300,
+            is_chat: false,
+            accent_hex: "#FF9F0A".into(),
+            chat_id: 0,
+        },
+        10_300,
+    ));
+
+    // Expire all 3 items naturally without clicking X -> ONLY the 2 chat conversations archive into unread_inbox (total 3 unread msgs)
+    sm.tick(15_000, &settings, false); // Rina -> Budi
+    sm.tick(20_000, &settings, false); // Budi -> Calendar
+    sm.tick(25_000, &settings, false); // Calendar -> Compact
+    sm.tick(30_000, &settings, false); // Calendar -> Idle
+    assert_eq!(sm.current_surface, IslandSurface::Idle);
+    assert_eq!(sm.unread_conversation_count(), 2);
+    assert_eq!(sm.unread_chat_count(), 3);
+
+    // New message from Rina pulls her 2 unread messages out of inbox and merges to burst_count == 3
+    assert!(sm.push_notification(mk_chat("td_1_3", "Telegram", "Rina", "Pesan 3", 1), 35_000));
+    assert_eq!(sm.active_notif_burst_count(), 3);
+    assert_eq!(sm.unread_conversation_count(), 1); // Budi still in unread_inbox
+    assert_eq!(sm.unread_chat_count(), 1);
+
+    // Explicitly dismissing Rina marks her read (does NOT re-archive into unread_inbox)
+    sm.dismiss_notification_at(36_000);
+    assert_eq!(sm.unread_conversation_count(), 1);
+    assert_eq!(sm.unread_chat_count(), 1);
+
+    // Clicking the permanent unread badge opens Budi straight into NotifExpanded
+    assert!(sm.open_unread_inbox_queue(37_000));
+    assert_eq!(sm.current_surface, IslandSurface::NotifExpanded);
+    assert_eq!(sm.active_notification.as_ref().unwrap().sender, "Budi");
+    assert_eq!(sm.unread_chat_count(), 0);
+
+    // Opening Tray panel while Budi is still active archives Budi back into unread_inbox instead of losing it
+    sm.open_panel(6, 38_000);
+    assert_eq!(sm.current_surface, IslandSurface::TrayPanel);
+    assert_eq!(sm.unread_conversation_count(), 1);
+    assert_eq!(sm.unread_chat_count(), 1);
+
+    // "Tandai Dibaca" clears unread inbox cleanly
+    sm.mark_all_read();
+    assert_eq!(sm.unread_chat_count(), 0);
+
+    // Regression: reopen_notification preserves unread_count & never duplicates an active conversation
+    assert!(sm.push_notification(mk_chat("td_9_1", "Telegram", "Dina", "Hai 1", 9), 40_000));
+    assert!(sm.push_notification(mk_chat("td_9_2", "Telegram", "Dina", "Hai 2", 9), 40_100));
+    sm.tick(45_000, &settings, false); // -> Compact
+    sm.tick(50_000, &settings, false); // -> archived with unread_count == 2
+    assert_eq!(sm.unread_chat_count(), 2);
+    let dina_item = sm.unread_inbox()[0].item.clone();
+    sm.reopen_notification(dina_item.clone(), 51_000);
+    assert_eq!(sm.active_notif_burst_count(), 2);
+    assert_eq!(sm.notif_queue_len(), 1);
+    assert_eq!(sm.unread_chat_count(), 0);
+    // Reopening the SAME active conversation again must NOT create a duplicate queue entry
+    sm.reopen_notification(dina_item, 51_500);
+    assert_eq!(sm.notif_queue_len(), 1);
+    assert_eq!(sm.active_notif_burst_count(), 2);
+    sm.dismiss_all_notifications();
+
+    // Regression: queue overflow (>20) archives evicted chats to unread_inbox, and open_unread_inbox_queue
+    // drains only MAX_NOTIF_QUEUE (20) leaving remaining unread chats safely in unread_inbox.
+    for i in 1..=25_i64 {
+        assert!(sm.push_notification(
+            mk_chat(&format!("td_bulk_{}", i), "Telegram", &format!("User{}", i), "Halo", 1000 + i),
+            60_000 + i * 10
+        ));
+    }
+    assert_eq!(sm.notif_queue_len(), 20);
+    assert_eq!(sm.unread_conversation_count(), 5);
+    assert!(sm.open_unread_inbox_queue(70_000));
+    assert_eq!(sm.notif_queue_len(), 20);
+    assert_eq!(sm.unread_conversation_count(), 5);
+}

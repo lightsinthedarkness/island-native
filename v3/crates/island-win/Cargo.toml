@@ -1,0 +1,10 @@
+[package]
+name = "island-win"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+island-core = { path = "../island-core" }
+serde.workspace = true
+serde_json.workspace = true
+windows.workspace = true

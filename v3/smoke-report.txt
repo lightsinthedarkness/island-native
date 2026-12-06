@@ -1,0 +1,13 @@
+HARDWARE: cpu=0.0% gpu=0.0% ram=12.5/15.4GB bat=100% wifi=true
+AUDIO_HUD: vol=100% muted=false mic_muted=false bright=80% supported=false
+PRIVACY: mic_active=false() cam_active=false()
+SQLITE_NOTIF: history_count=9
+TRAY_ICONS: count=12 with_png=12
+LOCAL_SHARE_QR: qr_size=37x37 url=http://127.0.0.1:53916/f/193d8f2cbb/smoke-report.share-test.txt download_ok=true
+WEATHER: available=true temp=27.0C cond=Berawan city=Jakarta
+LYRICS_LRCLIB: ok=true
+SFX_WAV: bytes=7980 ok=true
+AGENT_PIPE: name=\\.\pipe\IslandNative-V3-SmokeTest-18024 resp={"decision":"allow","always":false} ok=true
+FULLSCREEN_CHECK: desktop_or_fg_fullscreen=false
+E2E_UI_CHECK: ok=true notes=[]
+SMOKE_FAILED=0

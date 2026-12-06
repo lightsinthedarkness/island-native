@@ -1,0 +1,45 @@
+# === Secrets, Environment & Credentials (NEVER COMMIT) ===
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.pfx
+*.p12
+*.kdbx
+*secret*.json
+*secrets*.json
+*credential*.json
+*credentials*.json
+td/
+td_config*
+v2-settings.json
+v3-settings.json
+config.txt*
+*.bak
+*.bak-*
+*.backup*
+
+# === Build Artifacts & Caches ===
+target/
+v3/target/
+bin/
+obj/
+.tools/
+.vs/
+*.pdb
+*.exe
+*.dll
+*.lib
+*.exp
+*.log
+*.tmp
+*.old
+*.mp4
+
+# === OS & Editor Junk ===
+Thumbs.db
+Desktop.ini
+.DS_Store
+.vscode/
+.idea/
