@@ -1,0 +1,68 @@
+name: Build & Publish Windows Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-win64:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust GNU toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+          toolchain: stable-x86_64-pc-windows-gnu
+
+      - name: Run workspace unit & integration tests
+        working-directory: v3
+        shell: pwsh
+        run: cargo test --workspace
+
+      - name: Build optimized release binaries
+        working-directory: v3
+        shell: pwsh
+        run: cargo build --workspace --release
+
+      - name: Package portable win64 ZIP and SHA256SUMS
+        shell: pwsh
+        run: |
+          $tag = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { "v3.0.0-dev" }
+          $stage = Join-Path $env:RUNNER_TEMP "island-pkg"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+
+          Copy-Item "v3/target/release/IslandNativeV3.exe" $stage
+          Copy-Item "v3/target/release/IslandNativeTg.exe" $stage
+          Copy-Item "v3/scripts/install.ps1" $stage
+          Copy-Item "v3/scripts/uninstall.ps1" $stage
+          Copy-Item "README.md" $stage
+          Copy-Item "LICENSE" $stage
+
+          Set-Content -Path (Join-Path $stage "Install.cmd") -Encoding ASCII -Value "@echo off`r`npowershell -NoProfile -ExecutionPolicy Bypass -File `"%~dp0install.ps1`"`r`npause"
+          Set-Content -Path (Join-Path $stage "Uninstall.cmd") -Encoding ASCII -Value "@echo off`r`npowershell -NoProfile -ExecutionPolicy Bypass -File `"%~dp0uninstall.ps1`"`r`npause"
+
+          $zipName = "IslandNative-$tag-win64.zip"
+          $outDir = "release-artifacts"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          $zipPath = Join-Path $outDir $zipName
+          Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -Force
+
+          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content -Path (Join-Path $outDir "SHA256SUMS.txt") -Encoding ASCII -Value "$hash  $zipName"
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release-artifacts/IslandNative-*-win64.zip
+            release-artifacts/SHA256SUMS.txt
+          generate_release_notes: true

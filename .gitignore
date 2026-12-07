@@ -20,6 +20,9 @@ config.txt*
 *.bak-*
 *.backup*
 
+# === Legacy v2 (kept locally only, never pushed to GitHub) ===
+/v2/
+
 # === Build Artifacts & Caches ===
 target/
 v3/target/
