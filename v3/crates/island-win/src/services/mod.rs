@@ -87,6 +87,7 @@ pub enum ServiceCommand {
     TdSubmitCode(String),
     TdSubmitPassword(String),
     TdResetSession,
+    TdRestartHelper,
     ResolveAgentApproval(AgentDecision),
     Shutdown,
 }
@@ -509,6 +510,13 @@ fn services_worker_loop(
                 ServiceCommand::TdResetSession => {
                     if let Some(td) = &td_client {
                         td.reset_session();
+                    }
+                }
+                ServiceCommand::TdRestartHelper => {
+                    if let Some(td) = &td_client {
+                        td.restart_helper();
+                    } else {
+                        td_client = Some(TdIpcClient::start(td_tx.clone()));
                     }
                 }
                 ServiceCommand::ResolveAgentApproval(dec) => {

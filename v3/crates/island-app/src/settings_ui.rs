@@ -40,6 +40,9 @@ pub enum SettingsWindowEvent {
     TestNotif(bool),
     TestBurstNotif,
     OpenTgLogin,
+    ImportTdlibDll,
+    OpenTdlibFolder,
+    OpenTelegramApiPortal,
     CycleJsonTheme,
     PickWallpaperImage,
     ResetWallpaperImage,
@@ -171,10 +174,6 @@ impl SettingsWindowHost {
             let _ = SetForegroundWindow(host.hwnd);
         }
         Some(host)
-    }
-
-    pub fn hwnd(&self) -> HWND {
-        self.hwnd
     }
 
     pub fn focus(&self) {
@@ -382,6 +381,15 @@ impl SettingsWindowHost {
                     }
                     SettingsAction::OpenTgLogin => {
                         events.push(SettingsWindowEvent::OpenTgLogin);
+                    }
+                    SettingsAction::ImportTdlibDll => {
+                        events.push(SettingsWindowEvent::ImportTdlibDll);
+                    }
+                    SettingsAction::OpenTdlibFolder => {
+                        events.push(SettingsWindowEvent::OpenTdlibFolder);
+                    }
+                    SettingsAction::OpenTelegramApiPortal => {
+                        events.push(SettingsWindowEvent::OpenTelegramApiPortal);
                     }
                     SettingsAction::Save => {
                         self.saved = true;

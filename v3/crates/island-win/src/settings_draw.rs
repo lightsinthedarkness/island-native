@@ -2,7 +2,7 @@ use crate::d2d::{
     color_hex, color_rgba, draw_line, fill_circle, fill_rounded_rect, stroke_rounded_rect,
     D2dContext, ALIGN_CENTER, ALIGN_LEFT, ALIGN_RIGHT,
 };
-use crate::services::td_ipc::TdStatusSnapshot;
+use crate::services::td_ipc::{is_tdjson_installed, TdStatusSnapshot};
 use crate::text_input::TextInputState;
 use island_core::fft::build_qr_matrix;
 use island_core::geometry::RectF;
@@ -70,6 +70,9 @@ pub enum SettingsAction {
     TestBurstNotif,
     TestGeneralNotif,
     OpenTgLogin,
+    ImportTdlibDll,
+    OpenTdlibFolder,
+    OpenTelegramApiPortal,
     Cancel,
     Save,
 }
@@ -329,6 +332,123 @@ pub fn draw_settings_frame(
                 color_hex(accent, 1.0),
             );
             fill_circle(rt, bar.left + bar.width() * frac, bar.mid_y(), 7.5, color_rgba(255, 255, 255, 1.0));
+            y += 78.0;
+
+            // Quick Desktop Background & Lock Screen card right on Tab 0 (Tampilan)
+            let bg_card = RectF::new(cl, y, cr, (y + 92.0).min(footer_top - 8.0));
+            fill_rounded_rect(rt, bg_card, 12.0, color_rgba(34, 34, 38, 1.0));
+            let has_custom_wp = settings.atelier_wallpaper_enabled
+                && !settings.custom_wallpaper_path.trim().is_empty();
+            ctx.draw_text(
+                rt,
+                "Desktop Background & Lock Screen",
+                RectF::new(bg_card.left + 14.0, bg_card.top + 8.0, bg_card.right - 14.0, bg_card.top + 26.0),
+                12.5,
+                true,
+                color_rgba(255, 255, 255, 1.0),
+                ALIGN_LEFT,
+                false,
+            );
+            let bg_sub = if has_custom_wp {
+                "Gambar custom HD aktif (PNG lossless · Desktop + Lock Screen)".to_string()
+            } else if settings.atelier_wallpaper_enabled {
+                format!("Tema aktif: {} (otomatis sinkron Desktop & Lock Screen)", settings.active_theme_id)
+            } else {
+                "Menggunakan wallpaper asli Windows".to_string()
+            };
+            ctx.draw_text(
+                rt,
+                &bg_sub,
+                RectF::new(bg_card.left + 14.0, bg_card.top + 26.0, bg_card.right - 14.0, bg_card.top + 44.0),
+                10.5,
+                false,
+                color_rgba(152, 152, 157, 1.0),
+                ALIGN_LEFT,
+                false,
+            );
+            let by_top = bg_card.bottom - 38.0;
+            let by_bot = bg_card.bottom - 8.0;
+            let bg_gap = 8.0;
+            let inner_w = bg_card.width() - 28.0 - bg_gap * 2.0;
+            let bw1 = (inner_w * 0.36).round();
+            let bw2 = (inner_w * 0.31).round();
+            let b_pick = RectF::new(bg_card.left + 14.0, by_top, bg_card.left + 14.0 + bw1, by_bot);
+            let b_mid = RectF::new(b_pick.right + bg_gap, by_top, b_pick.right + bg_gap + bw2, by_bot);
+            let b_anim = RectF::new(b_mid.right + bg_gap, by_top, bg_card.right - 14.0, by_bot);
+            hits.items.push((b_pick, SettingsAction::PickWallpaperImage));
+            hits.items.push((
+                b_mid,
+                if has_custom_wp {
+                    SettingsAction::ResetWallpaperImage
+                } else {
+                    SettingsAction::CycleJsonTheme
+                },
+            ));
+            hits.items.push((b_anim, SettingsAction::ToggleLiveBgAnim));
+
+            fill_rounded_rect(rt, b_pick, 9.0, color_hex(accent, 0.24));
+            ctx.draw_text(
+                rt,
+                "Ganti Gambar…",
+                b_pick.inflate(-6.0, 0.0),
+                10.8,
+                true,
+                color_hex(accent, 1.0),
+                ALIGN_CENTER,
+                false,
+            );
+            fill_rounded_rect(
+                rt,
+                b_mid,
+                9.0,
+                if has_custom_wp {
+                    color_rgba(232, 131, 75, 0.20)
+                } else {
+                    color_rgba(48, 48, 52, 1.0)
+                },
+            );
+            ctx.draw_text(
+                rt,
+                if has_custom_wp { "Reset Bawaan" } else { "Ganti Tema" },
+                b_mid.inflate(-6.0, 0.0),
+                10.8,
+                true,
+                if has_custom_wp {
+                    color_rgba(245, 169, 127, 1.0)
+                } else {
+                    color_rgba(242, 242, 247, 1.0)
+                },
+                ALIGN_CENTER,
+                false,
+            );
+            fill_rounded_rect(
+                rt,
+                b_anim,
+                9.0,
+                if settings.live_bg_anim_enabled {
+                    color_hex(accent, 0.18)
+                } else {
+                    color_rgba(48, 48, 52, 1.0)
+                },
+            );
+            ctx.draw_text(
+                rt,
+                if settings.live_bg_anim_enabled {
+                    "Animasi: ON"
+                } else {
+                    "Animasi: OFF"
+                },
+                b_anim.inflate(-6.0, 0.0),
+                10.8,
+                true,
+                if settings.live_bg_anim_enabled {
+                    color_hex(accent, 1.0)
+                } else {
+                    color_rgba(174, 174, 178, 1.0)
+                },
+                ALIGN_CENTER,
+                false,
+            );
         }
 
         // 1: Notch
@@ -541,7 +661,8 @@ pub fn draw_settings_frame(
             );
 
             // JSON Theme Cycler + Custom HD Wallpaper Picker (+ Reset when custom active) + Live 3D Anim Toggle
-            let has_custom_wp = !settings.custom_wallpaper_path.trim().is_empty();
+            let has_custom_wp = settings.atelier_wallpaper_enabled
+                && !settings.custom_wallpaper_path.trim().is_empty();
             if has_custom_wp {
                 let gap = 6.0;
                 let avail = cr - cl - gap * 3.0;
@@ -800,11 +921,12 @@ pub fn draw_settings_frame(
 
         // 6: Telegram & Notifikasi Universal
         _ => {
-            let card = RectF::new(cl, y, cr, y + 132.0);
+            let dll_ready = is_tdjson_installed();
+            let card = RectF::new(cl, y, cr, y + 218.0);
             fill_rounded_rect(rt, card, 14.0, color_rgba(34, 34, 38, 1.0));
             ctx.draw_text(
                 rt,
-                "Telegram TDLib (Proses Terisolasi)",
+                "Telegram TDLib (Notifikasi & Balas Langsung)",
                 RectF::new(card.left + 16.0, card.top + 14.0, card.right - 16.0, card.top + 34.0),
                 13.5,
                 true,
@@ -825,33 +947,123 @@ pub fn draw_settings_frame(
             ctx.draw_text(
                 rt,
                 &format!("Status: {}", st_txt),
-                RectF::new(card.left + 16.0, card.top + 38.0, card.right - 16.0, card.top + 58.0),
-                12.0,
+                RectF::new(card.left + 16.0, card.top + 36.0, card.right - 16.0, card.top + 54.0),
+                11.8,
                 true,
                 status_col,
                 ALIGN_LEFT,
                 false,
             );
-            let btn = RectF::new(card.left + 16.0, card.bottom - 48.0, card.left + 290.0, card.bottom - 14.0);
-            hits.items.push((btn, SettingsAction::OpenTgLogin));
-            fill_rounded_rect(rt, btn, 10.0, color_hex(accent, 1.0));
+            let dll_txt = if dll_ready {
+                "✓ Library tdjson.dll terdeteksi & siap digunakan"
+            } else {
+                "! tdjson.dll belum dipasang — klik Impor tdjson.dll atau Buka Folder"
+            };
+            ctx.draw_text(
+                rt,
+                dll_txt,
+                RectF::new(card.left + 16.0, card.top + 56.0, card.right - 16.0, card.top + 74.0),
+                10.8,
+                true,
+                if dll_ready {
+                    color_rgba(124, 232, 181, 0.96)
+                } else {
+                    color_rgba(245, 169, 127, 0.96)
+                },
+                ALIGN_LEFT,
+                false,
+            );
+            ctx.draw_text_wrapped(
+                rt,
+                "Langkah cepat: 1) Impor tdjson.dll (+ DLL dependensi di folder sama)  ·  2) Ambil API ID & Hash di my.telegram.org  ·  3) Login QR / OTP.",
+                RectF::new(card.left + 16.0, card.top + 78.0, card.right - 16.0, card.top + 112.0),
+                10.4,
+                false,
+                color_rgba(168, 168, 174, 1.0),
+            );
+
+            // Row 1: Primary Login QR / OTP button
+            let btn_login = RectF::new(card.left + 16.0, card.top + 118.0, card.right - 16.0, card.top + 154.0);
+            hits.items.push((btn_login, SettingsAction::OpenTgLogin));
+            fill_rounded_rect(rt, btn_login, 10.0, color_hex(accent, 1.0));
             ctx.draw_text(
                 rt,
                 "Pengaturan Login Telegram (QR / OTP)…",
-                btn,
+                btn_login.inflate(-8.0, 0.0),
                 12.0,
                 true,
                 color_rgba(255, 255, 255, 1.0),
                 ALIGN_CENTER,
                 false,
             );
-            y += 148.0;
 
-            let uni = RectF::new(cl, y, cr, y + 106.0);
+            // Row 2: 3 self-service TDLib setup helper buttons
+            let gap = 8.0;
+            let row2_w = card.width() - 32.0 - gap * 2.0;
+            let w_imp = (row2_w * 0.36).round();
+            let w_dir = (row2_w * 0.34).round();
+            let r2_t = card.top + 164.0;
+            let r2_b = card.top + 200.0;
+            let b_imp = RectF::new(card.left + 16.0, r2_t, card.left + 16.0 + w_imp, r2_b);
+            let b_dir = RectF::new(b_imp.right + gap, r2_t, b_imp.right + gap + w_dir, r2_b);
+            let b_api = RectF::new(b_dir.right + gap, r2_t, card.right - 16.0, r2_b);
+            hits.items.push((b_imp, SettingsAction::ImportTdlibDll));
+            hits.items.push((b_dir, SettingsAction::OpenTdlibFolder));
+            hits.items.push((b_api, SettingsAction::OpenTelegramApiPortal));
+
+            fill_rounded_rect(
+                rt,
+                b_imp,
+                9.5,
+                if dll_ready {
+                    color_rgba(48, 48, 52, 1.0)
+                } else {
+                    color_hex(accent, 0.24)
+                },
+            );
+            ctx.draw_text(
+                rt,
+                "Impor tdjson.dll…",
+                b_imp.inflate(-6.0, 0.0),
+                10.6,
+                true,
+                if dll_ready {
+                    color_rgba(242, 242, 247, 1.0)
+                } else {
+                    color_hex(accent, 1.0)
+                },
+                ALIGN_CENTER,
+                false,
+            );
+            fill_rounded_rect(rt, b_dir, 9.5, color_rgba(48, 48, 52, 1.0));
+            ctx.draw_text(
+                rt,
+                "Buka Folder TDLib",
+                b_dir.inflate(-6.0, 0.0),
+                10.6,
+                true,
+                color_rgba(242, 242, 247, 1.0),
+                ALIGN_CENTER,
+                false,
+            );
+            fill_rounded_rect(rt, b_api, 9.5, color_rgba(48, 48, 52, 1.0));
+            ctx.draw_text(
+                rt,
+                "Ambil API ID ↗",
+                b_api.inflate(-6.0, 0.0),
+                10.6,
+                true,
+                color_rgba(242, 242, 247, 1.0),
+                ALIGN_CENTER,
+                false,
+            );
+            y += 232.0;
+
+            let uni = RectF::new(cl, y, cr, (y + 114.0).min(footer_top - 8.0));
             fill_rounded_rect(rt, uni, 14.0, color_rgba(34, 34, 38, 1.0));
             ctx.draw_text(
                 rt,
-                "Notifikasi Universal Windows (Semua Aplikasi)",
+                "Notifikasi Universal Windows (Tanpa TDLib)",
                 RectF::new(uni.left + 16.0, uni.top + 12.0, uni.right - 16.0, uni.top + 32.0),
                 13.0,
                 true,
@@ -861,7 +1073,7 @@ pub fn draw_settings_frame(
             );
             ctx.draw_text_wrapped(
                 rt,
-                "IslandNative v3 otomatis menangkap toast dari semua aplikasi Windows (WhatsApp, Discord, Slack, Mail, Browser, Sistem). Balas cepat Telegram dikirim langsung via TDLib/UIA; untuk aplikasi lain balasan disalin ke clipboard dan jendela aplikasi langsung difokuskan.",
+                "IslandNative v3 tetap otomatis menangkap toast dari semua aplikasi Windows (Telegram Desktop, WhatsApp, Discord, Slack, Mail, Browser). Dengan TDLib aktif, balasan dikirim langsung tanpa membuka jendela Telegram.",
                 RectF::new(uni.left + 16.0, uni.top + 36.0, uni.right - 16.0, uni.bottom - 10.0),
                 11.0,
                 false,

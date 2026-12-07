@@ -1,13 +1,16 @@
+use crate::system::to_wide;
 use island_core::state_machine::NotificationItem;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::HWND;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -31,6 +34,8 @@ pub enum TdIpcEvent {
 pub struct TdIpcClient {
     stdin: Arc<Mutex<Option<ChildStdin>>>,
     stop: Arc<AtomicBool>,
+    wake: Arc<(Mutex<u64>, Condvar)>,
+    event_tx: Sender<TdIpcEvent>,
     pub status: Arc<Mutex<TdStatusSnapshot>>,
 }
 
@@ -38,6 +43,7 @@ impl TdIpcClient {
     pub fn start(event_tx: Sender<TdIpcEvent>) -> Self {
         let stdin = Arc::new(Mutex::new(None));
         let stop = Arc::new(AtomicBool::new(false));
+        let wake = Arc::new((Mutex::new(0u64), Condvar::new()));
         let status = Arc::new(Mutex::new(TdStatusSnapshot {
             status: "memulai layanan Telegram…".into(),
             ..Default::default()
@@ -45,17 +51,21 @@ impl TdIpcClient {
 
         let stdin_bg = stdin.clone();
         let stop_bg = stop.clone();
+        let wake_bg = wake.clone();
         let status_bg = status.clone();
+        let tx_bg = event_tx.clone();
 
         let _ = std::thread::Builder::new()
             .name("island-tg-supervisor".into())
             .spawn(move || {
-                supervisor_loop(stdin_bg, stop_bg, status_bg, event_tx);
+                supervisor_loop(stdin_bg, stop_bg, wake_bg, status_bg, tx_bg);
             });
 
         Self {
             stdin,
             stop,
+            wake,
+            event_tx,
             status,
         }
     }
@@ -105,6 +115,24 @@ impl TdIpcClient {
         self.write_cmd(&json!({ "cmd": "reset_session" }));
     }
 
+    /// Gracefully cycle the isolated `IslandNativeTg.exe` helper so newly installed `tdjson.dll` loads immediately.
+    pub fn restart_helper(&self) {
+        if let Ok(mut g) = self.status.lock() {
+            g.ready = false;
+            g.status = "memuat ulang layanan Telegram…".into();
+            let _ = self.event_tx.send(TdIpcEvent::Status(g.clone()));
+        }
+        self.write_cmd(&json!({ "cmd": "shutdown" }));
+        if let Ok(mut guard) = self.stdin.lock() {
+            *guard = None;
+        }
+        let (lock, cvar) = &*self.wake;
+        if let Ok(mut gen) = lock.lock() {
+            *gen = gen.wrapping_add(1);
+            cvar.notify_all();
+        }
+    }
+
     fn write_cmd(&self, val: &Value) {
         if let Ok(line) = serde_json::to_string(val) {
             if let Ok(mut guard) = self.stdin.lock() {
@@ -123,6 +151,11 @@ impl Drop for TdIpcClient {
         self.write_cmd(&json!({ "cmd": "shutdown" }));
         if let Ok(mut guard) = self.stdin.lock() {
             *guard = None; // Closes stdin pipe -> child exits cleanly
+        }
+        let (lock, cvar) = &*self.wake;
+        if let Ok(mut gen) = lock.lock() {
+            *gen = gen.wrapping_add(1);
+            cvar.notify_all();
         }
     }
 }
@@ -144,21 +177,44 @@ fn find_helper_exe() -> Option<PathBuf> {
     None
 }
 
+fn sweep_old_tdlib_dlls() {
+    let dir = tdlib_install_dir();
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        for entry in rd.flatten() {
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if name.ends_with(".dll.old") {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
 fn supervisor_loop(
     stdin_slot: Arc<Mutex<Option<ChildStdin>>>,
     stop: Arc<AtomicBool>,
+    wake: Arc<(Mutex<u64>, Condvar)>,
     status_slot: Arc<Mutex<TdStatusSnapshot>>,
     event_tx: Sender<TdIpcEvent>,
 ) {
     let mut backoff_ms = 1000u64;
+    let mut seen_gen = wake.0.lock().map(|g| *g).unwrap_or(0);
     while !stop.load(Ordering::Relaxed) {
         let Some(helper_path) = find_helper_exe() else {
             if let Ok(mut g) = status_slot.lock() {
+                g.ready = false;
                 g.status = "IslandNativeTg.exe tidak ditemukan".into();
                 let _ = event_tx.send(TdIpcEvent::Status(g.clone()));
             }
-            return;
+            let (lock, cvar) = &*wake;
+            if let Ok(guard) = lock.lock() {
+                let (next_guard, _) = cvar.wait_timeout(guard, Duration::from_secs(5)).unwrap_or_else(|e| e.into_inner());
+                seen_gen = *next_guard;
+            }
+            continue;
         };
+
+        let spawn_gen = wake.0.lock().map(|g| *g).unwrap_or(seen_gen);
+        seen_gen = spawn_gen;
 
         let spawned: Result<Child, _> = Command::new(&helper_path)
             .stdin(Stdio::piped())
@@ -168,7 +224,17 @@ fn supervisor_loop(
             .spawn();
 
         let Ok(mut child) = spawned else {
-            std::thread::sleep(Duration::from_millis(backoff_ms));
+            let (lock, cvar) = &*wake;
+            if let Ok(guard) = lock.lock() {
+                let (next_guard, _) = cvar
+                    .wait_timeout(guard, Duration::from_millis(backoff_ms))
+                    .unwrap_or_else(|e| e.into_inner());
+                if *next_guard != seen_gen {
+                    seen_gen = *next_guard;
+                    backoff_ms = 1000;
+                    continue;
+                }
+            }
             backoff_ms = (backoff_ms * 2).min(30_000);
             continue;
         };
@@ -178,6 +244,16 @@ fn supervisor_loop(
         let child_stdout = child.stdout.take();
         if let Ok(mut g) = stdin_slot.lock() {
             *g = child_stdin;
+        }
+        // Catch any restart requested mid-spawn
+        if wake.0.lock().map(|g| *g != spawn_gen).unwrap_or(false) {
+            if let Ok(mut g) = stdin_slot.lock() {
+                *g = None;
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            sweep_old_tdlib_dlls();
+            continue;
         }
 
         if let Some(stdout) = child_stdout {
@@ -279,11 +355,209 @@ fn supervisor_loop(
         }
         let _ = child.kill();
         let _ = child.wait();
+        sweep_old_tdlib_dlls();
 
         if stop.load(Ordering::Relaxed) {
             break;
         }
-        std::thread::sleep(Duration::from_millis(backoff_ms));
+        if let Ok(mut g) = status_slot.lock() {
+            if g.ready {
+                g.ready = false;
+                g.status = "menyambung ulang layanan Telegram…".into();
+                let _ = event_tx.send(TdIpcEvent::Status(g.clone()));
+            }
+        }
+        // Wake immediately if restart_helper() was explicitly requested; otherwise backoff gently
+        let (lock, cvar) = &*wake;
+        if let Ok(guard) = lock.lock() {
+            if *guard != seen_gen {
+                seen_gen = *guard;
+                backoff_ms = 1000;
+                continue;
+            }
+            let (next_guard, _) = cvar
+                .wait_timeout(guard, Duration::from_millis(backoff_ms))
+                .unwrap_or_else(|e| e.into_inner());
+            if *next_guard != seen_gen {
+                seen_gen = *next_guard;
+                backoff_ms = 1000;
+                continue;
+            }
+        }
         backoff_ms = (backoff_ms * 2).min(30_000);
+    }
+}
+
+/// Target directory where `IslandNativeTg.exe` looks for `tdjson.dll` first.
+pub fn tdlib_install_dir() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            if dir.join("IslandNativeTg.exe").is_file() {
+                return dir.to_path_buf();
+            }
+        }
+    }
+    crate::data_dir().join("v3")
+}
+
+/// Returns `true` if `tdjson.dll` is present in any candidate path checked by `IslandNativeTg.exe`.
+pub fn is_tdjson_installed() -> bool {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            if dir.join("tdjson.dll").is_file() {
+                return true;
+            }
+        }
+    }
+    let dd = crate::data_dir();
+    dd.join("v3").join("tdjson.dll").is_file() || dd.join("v2").join("tdjson.dll").is_file()
+}
+
+/// Native Windows file picker for importing `tdjson.dll`.
+pub fn pick_tdjson_dll_dialog(owner: HWND) -> Option<String> {
+    use windows::Win32::UI::Controls::Dialogs::{
+        GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    };
+    let mut file_buf = [0u16; 520];
+    let filter: Vec<u16> = "TDLib Library (tdjson.dll)\0tdjson.dll\0DLL Files (*.dll)\0*.dll\0\0"
+        .encode_utf16()
+        .collect();
+    let title = to_wide("Pilih File tdjson.dll (TDLib Windows x64)");
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: owner,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        lpstrFile: windows::core::PWSTR(file_buf.as_mut_ptr()),
+        nMaxFile: file_buf.len() as u32,
+        lpstrTitle: PCWSTR(title.as_ptr()),
+        Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+        ..Default::default()
+    };
+    unsafe {
+        if GetOpenFileNameW(&mut ofn).as_bool() {
+            let end = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
+            let s = String::from_utf16_lossy(&file_buf[..end]).trim().to_string();
+            if !s.is_empty() && Path::new(&s).is_file() {
+                return Some(s);
+            }
+        }
+    }
+    None
+}
+
+fn same_canonical_path(a: &Path, b: &Path) -> bool {
+    matches!(
+        (std::fs::canonicalize(a), std::fs::canonicalize(b)),
+        (Ok(ca), Ok(cb)) if ca == cb
+    )
+}
+
+/// Replace an existing (possibly memory-mapped) Windows DLL safely by renaming it to `*.dll.old`
+/// on the same volume before copying the replacement into place.
+fn replace_dll_safely(src: &Path, dst: &Path, label: &str) -> Result<(), String> {
+    if same_canonical_path(src, dst) {
+        return Ok(());
+    }
+    if dst.is_file() {
+        let old_path = dst.with_extension("dll.old");
+        let _ = std::fs::remove_file(&old_path);
+        // Windows permits renaming an active mapped DLL even while a child process holds it open
+        if let Err(rename_err) = std::fs::rename(dst, &old_path) {
+            // Fall back to direct overwrite if rename fails (e.g. non-locked edge case)
+            return std::fs::copy(src, dst)
+                .map(|_| ())
+                .map_err(|e| format!("Gagal memperbarui {} ({}; {})", label, rename_err, e));
+        }
+    }
+    std::fs::copy(src, dst)
+        .map(|_| ())
+        .map_err(|e| format!("Gagal menyalin {}: {}", label, e))
+}
+
+/// Copy `tdjson.dll` and any matching sibling runtime DLLs (`libcrypto-*`, `libssl-*`,
+/// `z.dll`, `zlib1.dll`, `zlib.dll`) from the same folder into `dst_dir`.
+pub fn import_tdjson_bundle(src_dll: &Path, dst_dir: &Path) -> Result<usize, String> {
+    let fname = src_dll
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| "Path file tidak valid".to_string())?;
+    if !fname.eq_ignore_ascii_case("tdjson.dll") {
+        return Err("File yang dipilih harus bernama tdjson.dll".to_string());
+    }
+    if !src_dll.is_file() {
+        return Err("File tdjson.dll tidak ditemukan".to_string());
+    }
+    std::fs::create_dir_all(dst_dir).map_err(|e| format!("Gagal membuat folder tujuan: {}", e))?;
+
+    let mut copied = 0usize;
+    let dst_main = dst_dir.join("tdjson.dll");
+    replace_dll_safely(src_dll, &dst_main, "tdjson.dll")?;
+    copied += 1;
+
+    if let Some(src_dir) = src_dll.parent() {
+        for dep in [
+            "libcrypto-3-x64.dll",
+            "libssl-3-x64.dll",
+            "libcrypto-1_1-x64.dll",
+            "libssl-1_1-x64.dll",
+            "z.dll",
+            "zlib1.dll",
+            "zlib.dll",
+        ] {
+            let dep_src = src_dir.join(dep);
+            if dep_src.is_file() {
+                let dep_dst = dst_dir.join(dep);
+                replace_dll_safely(&dep_src, &dep_dst, dep)?;
+                copied += 1;
+            }
+        }
+    }
+    Ok(copied)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::import_tdjson_bundle;
+    use std::fs;
+
+    #[test]
+    fn import_tdjson_bundle_validates_filename_replaces_and_copies_siblings() {
+        let base = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("target")
+            .join(format!("island_td_import_test_{}", std::process::id()));
+        let src_dir = base.join("src");
+        let dst_dir = base.join("dst");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&src_dir).unwrap();
+
+        let wrong = src_dir.join("other.dll");
+        fs::write(&wrong, b"x").unwrap();
+        assert!(import_tdjson_bundle(&wrong, &dst_dir).is_err());
+
+        let main_dll = src_dir.join("tdjson.dll");
+        let crypto_dll = src_dir.join("libcrypto-3-x64.dll");
+        let z_dll = src_dir.join("z.dll");
+        fs::write(&main_dll, b"td-v1").unwrap();
+        fs::write(&crypto_dll, b"cr-v1").unwrap();
+        fs::write(&z_dll, b"z-v1").unwrap();
+
+        let count = import_tdjson_bundle(&main_dll, &dst_dir).unwrap();
+        assert_eq!(count, 3);
+        assert_eq!(fs::read(dst_dir.join("tdjson.dll")).unwrap(), b"td-v1");
+
+        // Re-importing over existing DLLs rotates old files to *.dll.old and writes v2 cleanly
+        fs::write(&main_dll, b"td-v2").unwrap();
+        let count2 = import_tdjson_bundle(&main_dll, &dst_dir).unwrap();
+        assert_eq!(count2, 3);
+        assert_eq!(fs::read(dst_dir.join("tdjson.dll")).unwrap(), b"td-v2");
+        assert!(dst_dir.join("tdjson.dll.old").is_file());
+
+        // Importing from dst_dir onto itself is a safe no-op
+        let count_same = import_tdjson_bundle(&dst_dir.join("tdjson.dll"), &dst_dir).unwrap();
+        assert_eq!(count_same, 3);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

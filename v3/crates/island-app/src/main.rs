@@ -43,7 +43,9 @@ use island_win::services::launcher::{
 };
 use island_win::services::sfx::{play_alert_chime, play_click};
 use island_win::services::shelf_share::pick_file_dialog;
-use island_win::services::td_ipc::TdStatusSnapshot;
+use island_win::services::td_ipc::{
+    import_tdjson_bundle, pick_tdjson_dll_dialog, tdlib_install_dir, TdStatusSnapshot,
+};
 use island_win::services::tiling_wm::TilingManager;
 use island_win::services::toast_notify::spawn_native_windows_toast;
 use island_win::services::tray_panel::{activate_tray_entry, show_tray_tile_context_menu};
@@ -199,6 +201,7 @@ struct AppState {
     active_reply_conv: Option<(String, String, i64)>,
     wp_apply_gen: Arc<AtomicU64>,
     pending_wp_pick: Option<mpsc::Receiver<Option<Result<(String, String), ()>>>>,
+    pending_td_dll_pick: Option<mpsc::Receiver<Option<Result<usize, String>>>>,
 }
 
 impl AppState {
@@ -1375,7 +1378,7 @@ impl AppState {
                 && !self.idle_lock_triggered
                 && !self.keep_awake_active
                 && !self.fullscreen_hidden
-                && !self.modal_open
+                && !self.is_modal_active()
                 && !self.lock_screen.is_open()
                 && !self.is_typing()
                 && idle_sec >= self.settings.auto_studio_lock_idle_sec as f64
@@ -1446,7 +1449,7 @@ impl AppState {
             self.sm.notif_queue_len(),
             self.sm.unread_chat_count(),
         );
-        self.sm.tick(now_ms, &self.settings, typing || self.modal_open);
+        self.sm.tick(now_ms, &self.settings, typing || self.is_modal_active());
         self.sync_reply_draft_for_active_notif();
         if let Some(sw) = &mut self.settings_win {
             sw.sync_td_status(&self.d2d, &self.settings, &self.td_status);
@@ -1532,7 +1535,7 @@ impl AppState {
             } else if should_auto_tuck_on_cursor_away(
                 self.sm.current_surface,
                 self.settings.notch_auto_hide,
-                typing || self.modal_open || self.sm.current_surface == IslandSurface::CommandBar,
+                typing || self.is_modal_active() || self.sm.current_surface == IslandSurface::CommandBar,
                 cx_dip,
                 local_y_dip,
                 self.win_left_dip,
@@ -1695,6 +1698,10 @@ impl AppState {
             sw.repaint(&self.d2d, &self.settings, &self.td_status);
         }
         self.push_quick_toast("Tema JSON Aktif", &name);
+    }
+
+    fn is_modal_active(&self) -> bool {
+        self.modal_open || self.pending_wp_pick.is_some() || self.pending_td_dll_pick.is_some()
     }
 
     fn custom_wallpaper_opt(&self) -> Option<&str> {
@@ -1922,21 +1929,28 @@ impl AppState {
         if let Some(rx) = self.pending_wp_pick.take() {
             match rx.try_recv() {
                 Ok(picked_res) => {
-                    self.modal_open = false;
                     match picked_res {
                         Some(Ok((saved_png, label))) => {
                             // Live preview without deleting original_settings's custom PNG until Save!
-                            self.settings.custom_wallpaper_path = saved_png;
+                            self.settings.custom_wallpaper_path = saved_png.clone();
                             self.settings.atelier_wallpaper_enabled = true;
                             self.apply_atelier_wallpaper_state();
                             self.apply_live_settings();
                             if let Some(sw) = &mut self.settings_win {
                                 sw.repaint(&self.d2d, &self.settings, &self.td_status);
+                                self.push_quick_toast(
+                                    "Wallpaper HD Diterapkan",
+                                    &format!("{} → Desktop & Lock Screen (klik Simpan)", label),
+                                );
+                            } else {
+                                // Settings window was closed before dialog finished -> commit & prune cleanly
+                                let _ = self.settings.save_to(&self.settings_path);
+                                self.prune_stale_custom_wallpapers(&saved_png);
+                                self.push_quick_toast(
+                                    "Wallpaper HD Disimpan",
+                                    &format!("{} → Desktop & Lock Screen (PNG lossless)", label),
+                                );
                             }
-                            self.push_quick_toast(
-                                "Wallpaper HD Diterapkan",
-                                &format!("{} → Desktop & Lock Screen (klik Simpan)", label),
-                            );
                         }
                         Some(Err(())) => {
                             self.push_quick_toast(
@@ -1950,9 +1964,38 @@ impl AppState {
                 Err(mpsc::TryRecvError::Empty) => {
                     self.pending_wp_pick = Some(rx);
                 }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.modal_open = false;
+                Err(mpsc::TryRecvError::Disconnected) => {}
+            }
+        }
+
+        // Poll async background TDLib DLL importer (zero UI freeze / zero re-entrancy)
+        if let Some(rx) = self.pending_td_dll_pick.take() {
+            match rx.try_recv() {
+                Ok(picked_res) => {
+                    match picked_res {
+                        Some(Ok(count)) => {
+                            self.send_svc(ServiceCommand::TdRestartHelper);
+                            if let Some(sw) = &mut self.settings_win {
+                                sw.repaint(&self.d2d, &self.settings, &self.td_status);
+                            }
+                            self.push_quick_toast(
+                                "TDLib Berhasil Dipasang",
+                                &format!(
+                                    "{} file DLL disalin — layanan Telegram dimuat ulang otomatis",
+                                    count
+                                ),
+                            );
+                        }
+                        Some(Err(err)) => {
+                            self.push_quick_toast("Gagal Impor tdjson.dll", &err);
+                        }
+                        None => {}
+                    }
                 }
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.pending_td_dll_pick = Some(rx);
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {}
             }
         }
 
@@ -2006,28 +2049,51 @@ impl AppState {
                     SettingsWindowEvent::OpenTgLogin => {
                         self.open_tg_login_window();
                     }
-                    SettingsWindowEvent::CycleJsonTheme => {
-                        self.cycle_json_theme();
-                    }
-                    SettingsWindowEvent::PickWallpaperImage => {
-                        if self.pending_wp_pick.is_none() {
-                            let owner_raw = self
-                                .settings_win
-                                .as_ref()
-                                .map(|s| s.hwnd().0 as isize)
-                                .unwrap_or(self.hwnd.0 as isize);
-                            let wp_dir = self.data_dir.join("themes");
-                            let out_name = format!("custom-wallpaper-{}.png", now_unix_ms());
+                    SettingsWindowEvent::ImportTdlibDll => {
+                        if self.pending_td_dll_pick.is_none() && self.pending_wp_pick.is_none() {
+                            let dst_dir = tdlib_install_dir();
                             let (tx, rx) = mpsc::channel();
-                            self.pending_wp_pick = Some(rx);
-                            self.modal_open = true;
+                            self.pending_td_dll_pick = Some(rx);
                             std::thread::spawn(move || unsafe {
                                 use windows::Win32::System::Com::{
                                     CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
                                 };
                                 let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+                                // Pass HWND::default() from worker thread to avoid cross-thread AttachThreadInput hazards
+                                let res = pick_tdjson_dll_dialog(HWND::default())
+                                    .map(|src| import_tdjson_bundle(std::path::Path::new(&src), &dst_dir));
+                                let _ = tx.send(res);
+                                if hr.is_ok() {
+                                    CoUninitialize();
+                                }
+                            });
+                        }
+                    }
+                    SettingsWindowEvent::OpenTdlibFolder => {
+                        let dst_dir = tdlib_install_dir();
+                        let _ = std::fs::create_dir_all(&dst_dir);
+                        open_shell_uri(&dst_dir.to_string_lossy());
+                    }
+                    SettingsWindowEvent::OpenTelegramApiPortal => {
+                        open_shell_uri("https://my.telegram.org/apps");
+                    }
+                    SettingsWindowEvent::CycleJsonTheme => {
+                        self.cycle_json_theme();
+                    }
+                    SettingsWindowEvent::PickWallpaperImage => {
+                        if self.pending_wp_pick.is_none() && self.pending_td_dll_pick.is_none() {
+                            let wp_dir = self.data_dir.join("themes");
+                            let out_name = format!("custom-wallpaper-{}.png", now_unix_ms());
+                            let (tx, rx) = mpsc::channel();
+                            self.pending_wp_pick = Some(rx);
+                            std::thread::spawn(move || unsafe {
+                                use windows::Win32::System::Com::{
+                                    CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
+                                };
+                                let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+                                // Pass HWND::default() from worker thread to avoid cross-thread AttachThreadInput hazards
                                 let res = if let Some(src_path) =
-                                    pick_wallpaper_image_dialog(HWND(owner_raw as *mut _))
+                                    pick_wallpaper_image_dialog(HWND::default())
                                 {
                                     let _ = std::fs::create_dir_all(&wp_dir);
                                     let out_path = wp_dir.join(&out_name);
@@ -2781,7 +2847,10 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_ACTIVATE => {
-            if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE && !state.modal_open && state.is_typing() {
+            if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE
+                && !state.is_modal_active()
+                && state.is_typing()
+            {
                 state.set_active_field(ActiveField::None);
                 if state.sm.current_surface == IslandSurface::CommandBar {
                     state.sm.close_command_bar(now_unix_ms());
@@ -2792,7 +2861,7 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_KILLFOCUS => {
-            if !state.modal_open && state.is_typing() {
+            if !state.is_modal_active() && state.is_typing() {
                 state.set_active_field(ActiveField::None);
                 if state.sm.current_surface == IslandSurface::CommandBar {
                     state.sm.close_command_bar(now_unix_ms());
@@ -3085,6 +3154,7 @@ fn main() {
         active_reply_conv: None,
         wp_apply_gen: Arc::new(AtomicU64::new(0)),
         pending_wp_pick: None,
+        pending_td_dll_pick: None,
     });
 
     unsafe {

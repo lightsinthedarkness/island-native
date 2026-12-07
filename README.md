@@ -24,7 +24,7 @@ Ultra-lightweight **Windows 11 Dynamic Island, Dock, Diegetic Desktop Widgets, L
 
 ## Architecture (`v3/`)
 - `crates/island-core`: Pure Rust logic — state machine, `LOFI4_SCENE` anchors, springs, geometry, themes, tiling, desktop notes pin/filter, command palette, parsers, settings/migration (`25` tests).
-- `crates/island-win`: Win32/Direct2D/WinRT platform layer — layered D2D renderer, widget/lock/anim drawing, SMTC, WASAPI FFT, SQLite/UIA notifications, wallpaper/LockScreen sync (`2` unit tests).
+- `crates/island-win`: Win32/Direct2D/WinRT platform layer — layered D2D renderer, widget/lock/anim drawing, SMTC, WASAPI FFT, SQLite/UIA notifications, wallpaper/LockScreen sync, TDLib IPC & DLL importer (`4` unit tests).
 - `crates/island-app`: Main `IslandNativeV3.exe` binary orchestrating Notch, Dock, Desktop Widgets/Notes/Animations, Studio Lock Screen, Atelier Lens, and Settings UI.
 - `crates/island-tg`: Isolated `IslandNativeTg.exe` TDLib JSON-line helper process.
 
@@ -35,6 +35,10 @@ cargo test --workspace
 cargo build --workspace --release
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\deploy.ps1 -SkipBuild
 ```
+
+## Quick Setup (Telegram TDLib & Custom Background)
+- **Desktop Background & Lock Screen (HD Lossless):** Open **Settings → `Tampilan`** (or **`Atelier & Tiling`**) → click **`Ganti Gambar…`** to pick any `PNG/JPG/WEBP/BMP` (auto cover-cropped to lossless PNG up to 4K for Desktop, Windows 11 Lock Screen & Studio Lock Screen), toggle **`Animasi: ON/OFF`**, or click **`Reset Bawaan`**.
+- **Telegram Direct Reply (TDLib):** Open **Settings → `Telegram`** → click **`Impor tdjson.dll…`** (auto-copies `tdjson.dll` + sibling runtime DLLs and reloads `IslandNativeTg.exe`), click **`Ambil API ID ↗`** (`my.telegram.org/apps`), then click **`Pengaturan Login Telegram (QR / OTP)…`**. Without TDLib, Windows Toast/UIA notifications still work automatically.
 
 ## Security & Secret Protection
 - Protected by `.gitignore` (excludes `.env`, keys, tokens, `td/` sessions, `v3-settings.json`, binaries, and build targets), local `gitleaks` pre-commit hook (`.pre-commit-config.yaml`), GitHub Actions [secret-scan.yml](file:///.github/workflows/secret-scan.yml), and GitHub Secret Scanning Push Protection.
