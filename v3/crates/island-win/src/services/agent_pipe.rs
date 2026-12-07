@@ -29,11 +29,21 @@ pub enum AgentDecision {
 
 #[derive(Debug, Clone)]
 pub enum AgentPipeEvent {
-    Activity { is_active: bool, summary: String },
+    Activity {
+        session_id: String,
+        agent_name: String,
+        is_active: bool,
+        summary: String,
+    },
     ApprovalRequest {
+        session_id: String,
         view: AgentApprovalView,
         started_ms: i64,
         responder: Arc<Mutex<Option<Sender<AgentDecision>>>>,
+    },
+    ApprovalExpired {
+        session_id: String,
+        started_ms: i64,
     },
 }
 
@@ -186,8 +196,13 @@ fn handle_pipe_client(
 
     if !line.is_empty() {
         let parsed = parse_agent_hook_payload(&line);
+        let (agent_name, session_id) = extract_agent_identity(&line);
         if parsed.event_name.eq_ignore_ascii_case("PermissionRequest") {
-            let tool_key = parsed.tool_name.to_ascii_lowercase();
+            let tool_key = format!(
+                "{}\x1f{}",
+                session_id.to_ascii_lowercase(),
+                parsed.tool_name.to_ascii_lowercase()
+            );
             let already_allowed = always_allowed
                 .lock()
                 .map(|g| g.contains(&tool_key))
@@ -196,21 +211,30 @@ fn handle_pipe_client(
                 AgentDecision::AllowAlwaysSession
             } else {
                 let (d_tx, d_rx): (Sender<AgentDecision>, Receiver<AgentDecision>) = mpsc::channel();
+                let started_ms = now_unix_ms();
                 let view = AgentApprovalView {
-                    agent_name: "Claude Code".into(),
+                    agent_name: agent_name.clone(),
                     tool_name: parsed.tool_name.clone(),
                     command_preview: parsed.command_preview.clone(),
                     cwd: parsed.cwd.clone(),
                     progress: 1.0,
                 };
                 let _ = event_tx.send(AgentPipeEvent::ApprovalRequest {
+                    session_id: session_id.clone(),
                     view,
-                    started_ms: now_unix_ms(),
+                    started_ms,
                     responder: Arc::new(Mutex::new(Some(d_tx))),
                 });
-                let dec = d_rx
-                    .recv_timeout(Duration::from_secs(60))
-                    .unwrap_or(AgentDecision::Deny);
+                let dec = match d_rx.recv_timeout(Duration::from_secs(60)) {
+                    Ok(d) => d,
+                    Err(_) => {
+                        let _ = event_tx.send(AgentPipeEvent::ApprovalExpired {
+                            session_id: session_id.clone(),
+                            started_ms,
+                        });
+                        AgentDecision::Deny
+                    }
+                };
                 if dec == AgentDecision::AllowAlwaysSession {
                     if let Ok(mut g) = always_allowed.lock() {
                         g.insert(tool_key);
@@ -236,6 +260,8 @@ fn handle_pipe_client(
             || parsed.event_name.eq_ignore_ascii_case("SessionEnd")
         {
             let _ = event_tx.send(AgentPipeEvent::Activity {
+                session_id,
+                agent_name,
                 is_active: false,
                 summary: String::new(),
             });
@@ -246,6 +272,8 @@ fn handle_pipe_client(
                 parsed.tool_name
             };
             let _ = event_tx.send(AgentPipeEvent::Activity {
+                session_id,
+                agent_name,
                 is_active: true,
                 summary,
             });
@@ -256,4 +284,32 @@ fn handle_pipe_client(
         let _ = DisconnectNamedPipe(pipe);
         let _ = CloseHandle(pipe);
     }
+}
+
+fn extract_agent_identity(raw_json: &str) -> (String, String) {
+    let val = serde_json::from_str::<serde_json::Value>(raw_json).ok();
+    let agent = val
+        .as_ref()
+        .and_then(|v| {
+            v.get("agent")
+                .or_else(|| v.get("agent_name"))
+                .or_else(|| v.get("client"))
+                .and_then(|s| s.as_str())
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Claude Code")
+        .to_string();
+    let session_id = val
+        .as_ref()
+        .and_then(|v| {
+            v.get("session_id")
+                .or_else(|| v.get("sessionId"))
+                .and_then(|s| s.as_str())
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("pipe:{}", s))
+        .unwrap_or_else(|| format!("pipe:{}", agent.to_ascii_lowercase()));
+    (agent, session_id)
 }

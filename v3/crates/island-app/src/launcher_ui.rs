@@ -1,4 +1,7 @@
-use island_core::launcher_index::{search_launcher, IndexedApp, LauncherCategory, LauncherEntry};
+use island_core::launcher_index::{
+    search_launcher_v4, IndexedApp, IndexedRemote, IndexedWindow, LauncherCategory, LauncherEntry,
+    RemoteKind,
+};
 use island_core::theme::CustomTheme;
 use island_core::tiling::TileLayout;
 use island_win::d2d::{D2dContext, LayeredSurface};
@@ -25,6 +28,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 #[derive(Debug, Clone)]
 pub enum LauncherAction {
+    FocusWindow(isize),
+    LaunchRemote { kind: RemoteKind, target: String },
     LaunchPath(String),
     CopyText(String),
     RunShell(String),
@@ -39,6 +44,10 @@ pub enum LauncherAction {
     PinTopWindow,
     ToggleKeepAwake,
     PickColorHex,
+    CleanTemp,
+    StartScreenOcr,
+    StripClipboardPlainText,
+    SaveObsidianNote(String),
 }
 
 struct LauncherShared {
@@ -55,6 +64,8 @@ pub struct LauncherWindowHost {
     shared: Box<LauncherShared>,
     surface: LayeredSurface,
     apps: Vec<IndexedApp>,
+    remotes: Vec<IndexedRemote>,
+    windows: Vec<IndexedWindow>,
     view: LauncherViewState,
     hits: LauncherHitMap,
     win_x_px: i32,
@@ -67,6 +78,9 @@ impl LauncherWindowHost {
     pub fn open(
         d2d: &D2dContext,
         apps: Vec<IndexedApp>,
+        remotes: Vec<IndexedRemote>,
+        windows: Vec<IndexedWindow>,
+        initial_filter: usize,
         tiling_enabled: bool,
         tiling_layout: TileLayout,
         theme: CustomTheme,
@@ -121,7 +135,9 @@ impl LauncherWindowHost {
         };
 
         let now = now_unix_ms();
+        let filter_idx = initial_filter.min(4);
         let mut view = LauncherViewState {
+            filter_idx,
             now_ms: now,
             tiling_enabled,
             tiling_layout,
@@ -130,13 +146,15 @@ impl LauncherWindowHost {
             ..Default::default()
         };
         view.input.focus(now);
-        view.results = search_launcher("", &apps, 0);
+        view.results = search_launcher_v4("", &apps, &remotes, &windows, filter_idx);
 
         let mut host = Self {
             hwnd,
             shared,
             surface,
             apps,
+            remotes,
+            windows,
             view,
             hits: LauncherHitMap::default(),
             win_x_px,
@@ -184,8 +202,18 @@ impl LauncherWindowHost {
             if !handled {
                 for (act_key, r) in &self.hits.quick_chips {
                     if r.contains(x, y) {
-                        action = map_builtin_payload(act_key);
-                        close = true;
+                        if act_key == "tab:remote" {
+                            self.view.filter_idx = 2;
+                            self.refresh_results();
+                            dirty = true;
+                        } else if act_key == "tab:windows" {
+                            self.view.filter_idx = 1;
+                            self.refresh_results();
+                            dirty = true;
+                        } else {
+                            action = map_builtin_payload(act_key);
+                            close = true;
+                        }
                         handled = true;
                         break;
                     }
@@ -209,7 +237,7 @@ impl LauncherWindowHost {
                 return (None, true);
             }
             if vk == VK_TAB.0 {
-                self.view.filter_idx = (self.view.filter_idx + 1) % 4;
+                self.view.filter_idx = (self.view.filter_idx + 1) % 5;
                 self.refresh_results();
                 dirty = true;
                 continue;
@@ -269,8 +297,13 @@ impl LauncherWindowHost {
     }
 
     fn refresh_results(&mut self) {
-        self.view.results =
-            search_launcher(&self.view.input.text, &self.apps, self.view.filter_idx);
+        self.view.results = search_launcher_v4(
+            &self.view.input.text,
+            &self.apps,
+            &self.remotes,
+            &self.windows,
+            self.view.filter_idx,
+        );
         self.view.selected = self
             .view
             .selected
@@ -319,6 +352,35 @@ impl Drop for LauncherWindowHost {
 
 fn entry_to_action(entry: &LauncherEntry) -> Option<LauncherAction> {
     match entry.category {
+        LauncherCategory::Window => entry
+            .payload
+            .parse::<isize>()
+            .ok()
+            .filter(|&h| h != 0)
+            .map(LauncherAction::FocusWindow),
+        LauncherCategory::Remote => {
+            if let Some(p) = entry.payload.strip_prefix("rdp:") {
+                Some(LauncherAction::LaunchRemote {
+                    kind: RemoteKind::Rdp,
+                    target: p.to_string(),
+                })
+            } else if let Some(h) = entry.payload.strip_prefix("ssh:") {
+                Some(LauncherAction::LaunchRemote {
+                    kind: RemoteKind::Ssh,
+                    target: h.to_string(),
+                })
+            } else {
+                None
+            }
+        }
+        LauncherCategory::Note => {
+            let trimmed = entry.payload.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(LauncherAction::SaveObsidianNote(trimmed.to_string()))
+            }
+        }
         LauncherCategory::App => Some(LauncherAction::LaunchPath(entry.payload.clone())),
         LauncherCategory::Math => Some(LauncherAction::CopyText(entry.payload.clone())),
         LauncherCategory::Shell => Some(LauncherAction::RunShell(entry.payload.clone())),
@@ -341,6 +403,9 @@ fn map_builtin_payload(p: &str) -> Option<LauncherAction> {
         "sys:pin_top" => Some(LauncherAction::PinTopWindow),
         "sys:awake" => Some(LauncherAction::ToggleKeepAwake),
         "sys:color_pick" => Some(LauncherAction::PickColorHex),
+        "sys:clean_temp" => Some(LauncherAction::CleanTemp),
+        "sys:screen_ocr" => Some(LauncherAction::StartScreenOcr),
+        "sys:paste_plain" => Some(LauncherAction::StripClipboardPlainText),
         s if s.starts_with("power:") => Some(LauncherAction::Power(s["power:".len()..].into())),
         _ => None,
     }

@@ -24,6 +24,7 @@ pub struct DockIconEntry {
 pub struct DockHitMap {
     pub shell_rect: RectF,
     pub icon_rects: Vec<(usize, RectF)>,
+    pub desktop_pills: Vec<(usize, RectF)>,
     pub status_rect: RectF,
 }
 
@@ -36,6 +37,9 @@ pub struct DockViewState {
     pub opacity: f32,
     pub is_peek_hidden: bool,
     pub wifi_online: bool,
+    pub vpn_badge: String,
+    pub desktop_idx: usize,
+    pub desktop_count: usize,
     pub battery_percent: i32,
     pub is_charging: bool,
     pub has_battery: bool,
@@ -52,6 +56,9 @@ impl Default for DockViewState {
             opacity: 1.0,
             is_peek_hidden: false,
             wifi_online: true,
+            vpn_badge: String::new(),
+            desktop_idx: 0,
+            desktop_count: 1,
             battery_percent: 100,
             is_charging: false,
             has_battery: true,
@@ -99,15 +106,43 @@ pub fn draw_dock_frame(
         return hits;
     }
 
-    let max_visible = 12usize;
-    let apps = &v.apps[..v.apps.len().min(max_visible)];
-    let overflow_count = v.apps.len().saturating_sub(max_visible);
-
     let base_icon = 44.0_f32;
     let icon_gap = 7.0_f32;
     let pad_x = 12.0_f32;
     let divider_w = 13.0_f32;
     let status_w = if v.has_battery { 102.0_f32 } else { 68.0_f32 };
+    let vd_indices: Vec<usize> = if v.desktop_count > 1 {
+        if v.desktop_count <= 4 {
+            (0..v.desktop_count).collect()
+        } else {
+            let max_start = v.desktop_count.saturating_sub(4);
+            let start = v.desktop_idx.saturating_sub(1).min(max_start);
+            (start..start + 4).collect()
+        }
+    } else {
+        Vec::new()
+    };
+    let show_vd_count = vd_indices.len();
+    let vd_cluster_w = if show_vd_count > 0 {
+        divider_w
+            + (show_vd_count as f32) * 20.0
+            + (show_vd_count.saturating_sub(1) as f32) * 4.0
+            + 4.0
+    } else {
+        0.0
+    };
+    // Dynamically cap visible app icons when Virtual Desktops pills are present so magnified icons + overflow never overlap VD pills
+    let max_visible = if show_vd_count > 0 {
+        let reserved = pad_x * 2.0 + vd_cluster_w + divider_w + status_w + 32.0 + divider_w + 56.0;
+        let avail_icons = (canvas_w - 28.0 - reserved).max(base_icon * 4.0);
+        ((avail_icons + icon_gap) / (base_icon + icon_gap))
+            .floor()
+            .clamp(4.0, 12.0) as usize
+    } else {
+        12usize
+    };
+    let apps = &v.apps[..v.apps.len().min(max_visible)];
+    let overflow_count = v.apps.len().saturating_sub(max_visible);
     let overflow_w = if overflow_count > 0 { 32.0_f32 } else { 0.0 };
 
     // Determine whether there is a pinned -> running-only split
@@ -122,7 +157,7 @@ pub fn draw_dock_frame(
             + apps.len().saturating_sub(1) as f32 * icon_gap
             + if has_pin_split { divider_w } else { 0.0 }
     };
-    let approx_shell_w = pad_x + icons_base_w + overflow_w + divider_w + status_w + pad_x;
+    let approx_shell_w = pad_x + icons_base_w + overflow_w + vd_cluster_w + divider_w + status_w + pad_x;
     let approx_left = (canvas_w - approx_shell_w) * 0.5;
 
     let mut scales = Vec::with_capacity(apps.len());
@@ -152,7 +187,7 @@ pub fn draw_dock_frame(
         total_icons_w = 44.0;
     }
 
-    let shell_w = (pad_x + total_icons_w + overflow_w + divider_w + status_w + pad_x)
+    let shell_w = (pad_x + total_icons_w + overflow_w + vd_cluster_w + divider_w + status_w + pad_x)
         .min(canvas_w - 28.0);
     let shell_h = 62.0_f32;
     let shell_left = (canvas_w - shell_w) * 0.5;
@@ -322,6 +357,62 @@ pub fn draw_dock_frame(
         );
     }
 
+    // Optional compact Virtual Desktops pills (shown when >=2 Windows desktops exist; slides when >4)
+    if show_vd_count > 0 {
+        let vd_div_x = shell_rect.right - pad_x - status_w - divider_w - vd_cluster_w + divider_w * 0.5;
+        draw_line(
+            rt,
+            vd_div_x,
+            shell_top + 15.0,
+            vd_div_x,
+            shell_bottom - 15.0,
+            1.0,
+            color_rgba(255, 255, 255, 0.14 * alpha),
+            None,
+        );
+        let mut vx = vd_div_x + divider_w * 0.5 + 2.0;
+        let vy = shell_top + (shell_h - 22.0) * 0.5;
+        for &d_idx in &vd_indices {
+            let pr = RectF::new(vx, vy, vx + 20.0, vy + 22.0);
+            hits.desktop_pills.push((d_idx, pr));
+            let active = d_idx == v.desktop_idx;
+            fill_rounded_rect(
+                rt,
+                pr,
+                7.0,
+                if active {
+                    color_hex(accent_hex, 0.30 * alpha)
+                } else {
+                    color_rgba(255, 255, 255, 0.07 * alpha)
+                },
+            );
+            if active {
+                stroke_rounded_rect(
+                    rt,
+                    pr.inflate(-0.5, -0.5),
+                    7.0,
+                    0.9,
+                    color_hex(accent_hex, 0.72 * alpha),
+                );
+            }
+            ctx.draw_text(
+                rt,
+                &(d_idx + 1).to_string(),
+                pr,
+                10.5,
+                active,
+                if active {
+                    color_rgba(255, 255, 255, alpha)
+                } else {
+                    color_rgba(174, 174, 178, alpha)
+                },
+                ALIGN_CENTER,
+                true,
+            );
+            vx += 24.0;
+        }
+    }
+
     // Divider before Status Cluster
     let status_div_x = shell_rect.right - pad_x - status_w - divider_w * 0.5;
     draw_line(
@@ -356,22 +447,35 @@ pub fn draw_dock_frame(
         true,
     );
 
-    // Bottom row of status cluster: Wi-Fi dot + status + Battery
+    // Bottom row of status cluster: VPN/Wi-Fi dot + status + Battery
     let sub_y = status_r.top + 23.0;
-    let dot_col = if v.wifi_online {
+    let has_vpn = !v.vpn_badge.is_empty();
+    let dot_col = if has_vpn {
+        color_rgba(56, 189, 248, alpha)
+    } else if v.wifi_online {
         color_rgba(48, 209, 88, alpha)
     } else {
         color_rgba(255, 159, 10, alpha)
     };
     fill_circle(rt, status_r.left + 6.0, sub_y + 8.0, 2.8, dot_col);
-    let wifi_lbl = if v.wifi_online { "Wi-Fi" } else { "Off" };
+    let wifi_lbl = if has_vpn {
+        v.vpn_badge.as_str()
+    } else if v.wifi_online {
+        "Wi-Fi"
+    } else {
+        "Off"
+    };
     ctx.draw_text(
         rt,
         wifi_lbl,
-        RectF::new(status_r.left + 12.0, sub_y, status_r.left + 48.0, sub_y + 16.0),
+        RectF::new(status_r.left + 12.0, sub_y, status_r.left + 52.0, sub_y + 16.0),
         10.0,
-        false,
-        color_rgba(199, 199, 204, alpha),
+        has_vpn,
+        if has_vpn {
+            color_rgba(186, 230, 253, alpha)
+        } else {
+            color_rgba(199, 199, 204, alpha)
+        },
         ALIGN_LEFT,
         false,
     );

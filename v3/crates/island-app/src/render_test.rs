@@ -78,11 +78,48 @@ pub fn run_all_surface_renders(out_dir: &Path) -> i32 {
             gpu_load: 18.0,
             gpu_temp: Some(48.0),
             ram_used_gb: 11.4,
-            ram_total_gb: 32.0,
+            ram_total_gb: 15.4,
+            disk_free_gb: 9.3,
+            disk_total_gb: 237.0,
             battery_percent: 84,
             is_charging: true,
             has_battery: true,
             wifi_online: true,
+            vpn: island_core::VpnStatusSnapshot {
+                globalprotect_up: true,
+                tailscale_up: true,
+                other_vpn_name: None,
+            },
+            top_processes: vec![
+                island_core::ProcessRamItem {
+                    pid: 1001,
+                    name: "brave".into(),
+                    instance_count: 28,
+                    ram_mb: 3076,
+                    protected: false,
+                },
+                island_core::ProcessRamItem {
+                    pid: 1002,
+                    name: "DeepSeek Harness".into(),
+                    instance_count: 10,
+                    ram_mb: 1655,
+                    protected: false,
+                },
+                island_core::ProcessRamItem {
+                    pid: 1003,
+                    name: "svchost".into(),
+                    instance_count: 83,
+                    ram_mb: 1475,
+                    protected: true,
+                },
+                island_core::ProcessRamItem {
+                    pid: 1004,
+                    name: "Antigravity".into(),
+                    instance_count: 10,
+                    ram_mb: 1330,
+                    protected: false,
+                },
+            ],
             clock_text: "03:12".into(),
         },
         media: MediaSnapshot {
@@ -379,14 +416,73 @@ pub fn run_all_surface_renders(out_dir: &Path) -> i32 {
     v.radius = sh.radius;
     ok &= render("v3-19-panel-media.png", 520, 260, &settings, &v);
 
-    // 20. HardwarePanel (Control Center)
+    // 20. HardwarePanel (Control Center — RAM / Audio App / AI Agents + Virtual Desktops)
     sm.open_panel(2, 18_000);
     let sh = sm.compute_shape(&settings);
     v.surface = IslandSurface::HardwarePanel;
     v.width = sh.width;
     v.height = sh.height;
     v.radius = sh.radius;
-    ok &= render("v3-20-panel-hardware.png", 530, 300, &settings, &v);
+    v.virtual_desktops = island_core::VirtualDesktopSnapshot {
+        current_idx: 0,
+        count: 3,
+    };
+    v.app_audio_sessions = vec![
+        island_core::AppAudioSession {
+            pid: 2001,
+            name: "Brave".into(),
+            volume_percent: 78,
+            is_muted: false,
+            is_active: true,
+        },
+        island_core::AppAudioSession {
+            pid: 2002,
+            name: "Zoom".into(),
+            volume_percent: 100,
+            is_muted: false,
+            is_active: true,
+        },
+        island_core::AppAudioSession {
+            pid: 2003,
+            name: "MuMuPlayer".into(),
+            volume_percent: 45,
+            is_muted: true,
+            is_active: false,
+        },
+    ];
+    v.agent_sessions = vec![
+        island_core::AgentSessionItem {
+            id: "pipe:claude".into(),
+            name: "Claude Code".into(),
+            summary: "Running cargo test --workspace".into(),
+            state: island_core::AgentRunState::Running,
+            hwnd: 101,
+            updated_ms: 1000,
+        },
+        island_core::AgentSessionItem {
+            id: "win:202".into(),
+            name: "Antigravity".into(),
+            summary: "islandnatif — Fase 3".into(),
+            state: island_core::AgentRunState::Idle,
+            hwnd: 202,
+            updated_ms: 900,
+        },
+        island_core::AgentSessionItem {
+            id: "win:303".into(),
+            name: "DeepSeek Harness".into(),
+            summary: "Audit pipeline".into(),
+            state: island_core::AgentRunState::Done,
+            hwnd: 303,
+            updated_ms: 800,
+        },
+    ];
+    v.hw_sub_tab = 0;
+    ok &= render("v3-20-panel-hardware.png", 530, 392, &settings, &v);
+    v.hw_sub_tab = 1;
+    ok &= render("v3-20b-panel-hardware-audio.png", 530, 392, &settings, &v);
+    v.hw_sub_tab = 2;
+    ok &= render("v3-20c-panel-hardware-agents.png", 530, 392, &settings, &v);
+    v.hw_sub_tab = 0;
 
     // 21. FocusTimerPanel
     sm.open_panel(3, 19_000);
@@ -426,14 +522,25 @@ pub fn run_all_surface_renders(out_dir: &Path) -> i32 {
             text: "cargo build --workspace --release".into(),
             copied_at: "03:10".into(),
             is_pinned: true,
+            ..Default::default()
+        },
+        ClipboardEntry {
+            text: "Gambar 1920×1080 · 03:08".into(),
+            copied_at: "03:08".into(),
+            is_pinned: false,
+            is_image: true,
+            image_path: None,
+            image_w: 1920,
+            image_h: 1080,
         },
         ClipboardEntry {
             text: "https://github.com/rust-lang/rust".into(),
             copied_at: "03:05".into(),
             is_pinned: false,
+            ..Default::default()
         },
     ];
-    ok &= render("v3-22-panel-shelf-files.png", 520, 276, &settings, &v);
+    ok &= render("v3-22-panel-shelf-files.png", 520, 316, &settings, &v);
 
     // 23. ShelfPanel (AirDrop QR)
     if let Some((qsz, qbits)) = build_qr_matrix("http://192.168.1.12:49152/Laporan-Q4.pdf") {
@@ -443,13 +550,13 @@ pub fn run_all_surface_renders(out_dir: &Path) -> i32 {
             size: qsz,
             modules: qbits,
         });
-        ok &= render("v3-23-panel-shelf-qr.png", 520, 276, &settings, &v);
+        ok &= render("v3-23-panel-shelf-qr.png", 520, 316, &settings, &v);
         v.active_qr = None;
     }
 
     // 24. ShelfPanel (Pinned Clipboard)
     v.shelf_show_clipboard = true;
-    ok &= render("v3-24-panel-shelf-clipboard.png", 520, 276, &settings, &v);
+    ok &= render("v3-24-panel-shelf-clipboard.png", 520, 316, &settings, &v);
     v.shelf_show_clipboard = false;
 
     // 25. CalendarPanel (2-column Calendar + Weather + To-Do)
@@ -602,6 +709,9 @@ pub fn run_all_surface_renders(out_dir: &Path) -> i32 {
         opacity: 1.0,
         is_peek_hidden: false,
         wifi_online: true,
+        vpn_badge: "GP+TS".into(),
+        desktop_idx: 0,
+        desktop_count: 3,
         battery_percent: 84,
         is_charging: true,
         has_battery: true,

@@ -41,7 +41,7 @@ pub fn run_service_smoke_tests(report_path: &Path) -> i32 {
 
     // 1. Hardware + Audio + Privacy
     let mut hw = HardwareMonitor::new();
-    let snap = hw.poll_hardware();
+    let snap = hw.poll_hardware(true);
     let audio = AudioHudController::new();
     let priv_snap = poll_privacy_consent();
     lines.push(format!(
@@ -188,7 +188,7 @@ pub fn run_service_smoke_tests(report_path: &Path) -> i32 {
 
     if let Ok(d2d) = D2dContext::new() {
         let settings = AppSettings::default();
-        if let Ok(mut surf) = LayeredSurface::new(&d2d, 540, 320, 1.0) {
+        if let Ok(mut surf) = LayeredSurface::new(&d2d, 540, 392, 1.0) {
             // 8a. Chat notification hit boxes (reply box, send btn, open_app_btn, close_btn)
             let mut v = NotchViewState::default();
             v.surface = IslandSurface::NotifExpanded;
@@ -236,9 +236,9 @@ pub fn run_service_smoke_tests(report_path: &Path) -> i32 {
             // 8c. All 6 interactive panels hit-maps
             for (surface, w, h) in [
                 (IslandSurface::MediaPanel, 440.0, 208.0),
-                (IslandSurface::HardwarePanel, 468.0, 252.0),
+                (IslandSurface::HardwarePanel, 476.0, 354.0),
                 (IslandSurface::FocusTimerPanel, 440.0, 198.0),
-                (IslandSurface::ShelfPanel, 460.0, 224.0),
+                (IslandSurface::ShelfPanel, 472.0, 268.0),
                 (IslandSurface::CalendarPanel, 468.0, 274.0),
                 (IslandSurface::TrayPanel, 468.0, 232.0),
             ] {
@@ -381,7 +381,7 @@ pub fn run_service_smoke_tests(report_path: &Path) -> i32 {
                     &lv,
                 );
             });
-            if lh.filter_tabs.len() != 4 || lh.quick_chips.len() != 4 || lh.result_rows.is_empty() {
+            if lh.filter_tabs.len() != 5 || lh.quick_chips.len() != 4 || lh.result_rows.is_empty() {
                 ui_ok = false;
                 ui_notes.push("atelier_lens_hitmap_missing");
             }

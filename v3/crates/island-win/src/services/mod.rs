@@ -4,6 +4,8 @@ pub mod hardware;
 pub mod http;
 pub mod launcher;
 pub mod media;
+pub mod ocr_obsidian;
+pub mod ops_guard;
 pub mod privacy;
 pub mod sfx;
 pub mod shelf_share;
@@ -15,13 +17,21 @@ pub mod toast_notify;
 pub mod tray_panel;
 pub mod wallpaper;
 pub mod weather_todo;
+pub mod workspace_ops;
 
 use crate::notch_draw::{AgentApprovalView, LocalQrView, TrayIconView};
 use crate::services::agent_pipe::{AgentDecision, AgentPipeEvent, AgentPipeServer};
-use crate::services::audio_hud::AudioHudController;
+use crate::services::audio_hud::{
+    sample_app_audio_sessions, set_app_audio_volume_percent, toggle_app_audio_mute,
+    AudioHudController,
+};
 use crate::services::hardware::HardwareMonitor;
 use crate::services::launcher::{focus_or_launch_notification_app, launch_app};
 use crate::services::media::MediaController;
+use crate::services::ocr_obsidian::{
+    append_obsidian_quick_note, capture_screen_region_bgra, recognize_bgra_with_winrt_ocr,
+};
+use crate::services::ops_guard::terminate_process_group;
 use crate::services::privacy::{poll_privacy_consent, PrivacySnapshot};
 use crate::services::shelf_share::{LocalShareServer, ShelfClipboardStore};
 use crate::services::sqlite_notif::UniversalNotifWatcher;
@@ -29,9 +39,19 @@ use crate::services::td_ipc::{TdIpcClient, TdIpcEvent, TdStatusSnapshot};
 use crate::services::tg_uia::{try_send_telegram_reply_uia, TelegramUiaScanner};
 use crate::services::tray_panel::scan_real_tray_icons;
 use crate::services::weather_todo::WeatherTodoStore;
-use crate::system::{now_unix_ms, read_clipboard_text, write_clipboard_text};
+use crate::services::workspace_ops::{
+    create_virtual_desktop, detect_running_ai_agent_windows, poll_virtual_desktops,
+    switch_virtual_desktop_delta,
+};
+use crate::system::{
+    now_unix_ms, read_clipboard_image_png, read_clipboard_text, write_clipboard_image_from_png,
+    write_clipboard_plain_text, write_clipboard_text,
+};
 use island_core::state_machine::{DeviceAlertEvent, HudEvent, NotificationItem};
-use island_core::{ClipboardEntry, HardwareSnapshot, MediaSnapshot, ShelfFileItem, TodoItem, WeatherSnapshot};
+use island_core::{
+    AgentRunState, AgentSessionItem, AppAudioSession, ClipboardEntry, HardwareSnapshot,
+    MediaSnapshot, ShelfFileItem, TodoItem, VirtualDesktopSnapshot, WeatherSnapshot,
+};
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -53,6 +73,15 @@ pub enum ServiceCommand {
     MediaSeekSec(f64),
     SetFftNeeded(bool),
     SetHardwarePanelOpen(bool),
+    SetHwSubTab(u8),
+    ToggleAppAudioMute(String),
+    SetAppAudioVolume {
+        app_name: String,
+        percent: i32,
+    },
+    SwitchVirtualDesktop(i32),
+    SwitchVirtualDesktopTo(usize),
+    CreateVirtualDesktop,
     SetVolume(i32),
     ToggleMute,
     SetBrightness(i32),
@@ -89,11 +118,23 @@ pub enum ServiceCommand {
     TdResetSession,
     TdRestartHelper,
     ResolveAgentApproval(AgentDecision),
+    KillProcessGroup(String),
+    CleanTempCache,
+    RunScreenOcr {
+        x_px: i32,
+        y_px: i32,
+        w_px: i32,
+        h_px: i32,
+    },
+    SaveObsidianNote(String),
+    StripClipboardToPlainText,
+    RestoreClipboardEntry(usize),
     Shutdown,
 }
 
 #[derive(Debug, Clone)]
 pub struct PendingApproval {
+    pub session_id: String,
     pub view: AgentApprovalView,
     pub started_ms: i64,
     pub responder: Arc<Mutex<Option<Sender<AgentDecision>>>>,
@@ -123,6 +164,9 @@ pub struct ServiceSharedState {
     pub notif_history: Vec<NotificationItem>,
     pub is_agent_active: bool,
     pub agent_summary: String,
+    pub agent_sessions: Vec<AgentSessionItem>,
+    pub app_audio_sessions: Vec<AppAudioSession>,
+    pub virtual_desktops: VirtualDesktopSnapshot,
     pub td_status: TdStatusSnapshot,
     // Queued one-shot events consumed by UI thread
     pub pending_notifs: Vec<NotificationItem>,
@@ -167,9 +211,7 @@ impl ServiceRuntime {
         let _ = std::thread::Builder::new()
             .name("island-services".into())
             .spawn(move || {
-                unsafe {
-                    let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-                }
+                let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
                 services_worker_loop(
                     hwnd_raw,
                     data_dir,
@@ -182,8 +224,10 @@ impl ServiceRuntime {
                     td_rx,
                     stop_bg,
                 );
-                unsafe {
-                    CoUninitialize();
+                if com_ok {
+                    unsafe {
+                        CoUninitialize();
+                    }
                 }
             });
 
@@ -249,11 +293,14 @@ fn services_worker_loop(
     let mut last_clip_seq = unsafe { GetClipboardSequenceNumber() };
     let mut fft_needed = false;
     let mut hw_panel_open = false;
+    let mut hw_sub_tab: u8 = 0; // 0=RAM, 1=Audio App, 2=AI Agents
+    let mut pipe_agents: Vec<AgentSessionItem> = Vec::new();
 
     // Initial sync into shared state
     {
-        let initial_hw = hw.poll_hardware();
+        let initial_hw = hw.poll_hardware(false);
         let initial_priv = poll_privacy_consent();
+        let initial_vd = poll_virtual_desktops();
         let _ = notif_watcher.poll_once();
         if let Ok(mut st) = shared.lock() {
             st.volume_percent = audio_hud.volume_percent;
@@ -263,6 +310,7 @@ fn services_worker_loop(
             st.hardware = initial_hw;
             st.wifi_online = hw.wifi_online;
             st.privacy = initial_priv;
+            st.virtual_desktops = initial_vd;
             st.weather = wt.weather.clone();
             st.todos = wt.todos.clone();
             st.shelf_files = shelf.files.clone();
@@ -275,6 +323,9 @@ fn services_worker_loop(
     let mut tick: u64 = 0;
     let mut weather_boot_done = benchmark_mode; // skip external HTTP during offline benchmark unless forced
     let weather_busy = Arc::new(AtomicBool::new(false));
+    let clean_temp_busy = Arc::new(AtomicBool::new(false));
+    let ocr_busy = Arc::new(AtomicBool::new(false));
+    let vd_busy = Arc::new(AtomicBool::new(false));
     let mut last_pushed_lyric = String::new();
 
     while !stop.load(Ordering::Relaxed) {
@@ -312,13 +363,99 @@ fn services_worker_loop(
                     hw.set_gpu_sampling_active(open);
                     if open {
                         audio_hud.read_brightness();
-                        let h = hw.poll_hardware();
+                        let h = hw.poll_hardware(hw_sub_tab == 0);
+                        let vd = poll_virtual_desktops();
+                        let app_audio = if hw_sub_tab == 1 {
+                            sample_app_audio_sessions(5)
+                        } else {
+                            Vec::new()
+                        };
+                        let merged_agents = if hw_sub_tab == 2 {
+                            merge_agent_sessions(&pipe_agents, detect_running_ai_agent_windows())
+                        } else {
+                            pipe_agents.clone()
+                        };
                         if let Ok(mut st) = shared.lock() {
                             st.hardware = h;
+                            st.virtual_desktops = vd;
                             st.brightness_percent = audio_hud.brightness_percent;
+                            if hw_sub_tab == 1 {
+                                st.app_audio_sessions = app_audio;
+                            }
+                            if hw_sub_tab == 2 {
+                                st.agent_sessions = merged_agents;
+                            }
                         }
                         dirty = true;
                     }
+                }
+                ServiceCommand::SetHwSubTab(tab) => {
+                    hw_sub_tab = tab.min(2);
+                    if hw_panel_open {
+                        let h = hw.poll_hardware(hw_sub_tab == 0);
+                        let app_audio = if hw_sub_tab == 1 {
+                            Some(sample_app_audio_sessions(5))
+                        } else {
+                            None
+                        };
+                        let agents = if hw_sub_tab == 2 {
+                            Some(merge_agent_sessions(
+                                &pipe_agents,
+                                detect_running_ai_agent_windows(),
+                            ))
+                        } else {
+                            None
+                        };
+                        if let Ok(mut st) = shared.lock() {
+                            st.hardware = h;
+                            if let Some(a) = app_audio {
+                                st.app_audio_sessions = a;
+                            }
+                            if let Some(ag) = agents {
+                                st.agent_sessions = ag;
+                            }
+                        }
+                        dirty = true;
+                    }
+                }
+                ServiceCommand::ToggleAppAudioMute(app_name) => {
+                    if toggle_app_audio_mute(&app_name) {
+                        let sessions = sample_app_audio_sessions(5);
+                        if let Ok(mut st) = shared.lock() {
+                            st.app_audio_sessions = sessions;
+                        }
+                        dirty = true;
+                    }
+                }
+                ServiceCommand::SetAppAudioVolume { app_name, percent } => {
+                    if set_app_audio_volume_percent(&app_name, percent) {
+                        let sessions = sample_app_audio_sessions(5);
+                        if let Ok(mut st) = shared.lock() {
+                            st.app_audio_sessions = sessions;
+                        }
+                        dirty = true;
+                    }
+                }
+                ServiceCommand::SwitchVirtualDesktop(delta) => {
+                    if delta != 0 {
+                        spawn_virtual_desktop_op(
+                            &shared,
+                            &vd_busy,
+                            hwnd_raw,
+                            VdOp::Delta(delta),
+                        );
+                    }
+                }
+                ServiceCommand::SwitchVirtualDesktopTo(target_idx) => {
+                    spawn_virtual_desktop_op(
+                        &shared,
+                        &vd_busy,
+                        hwnd_raw,
+                        VdOp::ToIndex(target_idx),
+                    );
+                }
+                ServiceCommand::CreateVirtualDesktop => {
+                    spawn_virtual_desktop_op(&shared, &vd_busy, hwnd_raw, VdOp::Create);
                 }
                 ServiceCommand::SetVolume(pct) => {
                     let ev = audio_hud.set_volume_percent(pct);
@@ -530,33 +667,283 @@ fn services_worker_loop(
                                 let _ = tx.send(dec);
                             }
                         }
+                        let ts = now_unix_ms();
+                        let (next_state, next_summary) = if dec == AgentDecision::Deny {
+                            (AgentRunState::Done, format!("Ditolak: {}", p.view.tool_name))
+                        } else {
+                            (AgentRunState::Running, p.view.tool_name.clone())
+                        };
+                        upsert_pipe_agent(
+                            &mut pipe_agents,
+                            p.session_id,
+                            p.view.agent_name,
+                            next_summary,
+                            next_state,
+                            ts,
+                        );
+                        let (any_active, headline) = summarize_pipe_agents(&pipe_agents);
+                        let merged = if hw_panel_open && hw_sub_tab == 2 {
+                            merge_agent_sessions(&pipe_agents, detect_running_ai_agent_windows())
+                        } else {
+                            pipe_agents.clone()
+                        };
+                        if let Ok(mut st) = shared.lock() {
+                            st.is_agent_active = any_active;
+                            st.agent_summary = headline;
+                            st.agent_sessions = merged;
+                        }
                     }
                     dirty = true;
+                }
+                ServiceCommand::KillProcessGroup(name) => {
+                    let killed = terminate_process_group(&name);
+                    let h = hw.poll_hardware(hw_panel_open);
+                    let ts = now_unix_ms();
+                    if let Ok(mut st) = shared.lock() {
+                        st.hardware = h;
+                        st.pending_alerts.push(DeviceAlertEvent {
+                            kind: island_core::state_machine::DeviceAlertKind::SystemGuard,
+                            title: if killed > 0 {
+                                format!("Proses {} dihentikan", name)
+                            } else {
+                                format!("Gagal hentikan {}", name)
+                            },
+                            subtitle: if killed > 0 {
+                                format!("{} instance ditutup · RAM dilegakan", killed)
+                            } else {
+                                "Proses sistem terlindungi atau butuh hak admin".into()
+                            },
+                            battery_percent: None,
+                            accent_hex: if killed > 0 {
+                                "#30D158".into()
+                            } else {
+                                "#FF9F0A".into()
+                            },
+                            duration_seconds: 3.2,
+                            timestamp_ms: ts,
+                        });
+                    }
+                    dirty = true;
+                }
+                ServiceCommand::CleanTempCache => {
+                    spawn_clean_temp(&shared, &clean_temp_busy, hwnd_raw);
+                }
+                ServiceCommand::RunScreenOcr {
+                    x_px,
+                    y_px,
+                    w_px,
+                    h_px,
+                } => {
+                    spawn_screen_ocr(&shared, &ocr_busy, hwnd_raw, x_px, y_px, w_px, h_px);
+                }
+                ServiceCommand::SaveObsidianNote(note_text) => {
+                    let ts = now_unix_ms();
+                    let alert = match append_obsidian_quick_note(&data_dir, &note_text) {
+                        Ok((vault, path)) => {
+                            let fname = path
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("Quick-Notes.md");
+                            DeviceAlertEvent {
+                                kind: island_core::state_machine::DeviceAlertKind::SystemGuard,
+                                title: format!("Tersimpan di {}", vault),
+                                subtitle: format!("Inbox/{}", fname),
+                                battery_percent: None,
+                                accent_hex: "#BF5AF2".into(),
+                                duration_seconds: 3.4,
+                                timestamp_ms: ts,
+                            }
+                        }
+                        Err(err) => DeviceAlertEvent {
+                            kind: island_core::state_machine::DeviceAlertKind::SystemGuard,
+                            title: "Obsidian Quick Note Gagal".into(),
+                            subtitle: err,
+                            battery_percent: None,
+                            accent_hex: "#FF9F0A".into(),
+                            duration_seconds: 3.2,
+                            timestamp_ms: ts,
+                        },
+                    };
+                    if let Ok(mut st) = shared.lock() {
+                        st.pending_alerts.push(alert);
+                    }
+                    dirty = true;
+                }
+                ServiceCommand::StripClipboardToPlainText => {
+                    let ts = now_unix_ms();
+                    let alert = if let Some(raw) = read_clipboard_text() {
+                        let plain = island_core::normalize_plain_text(&raw);
+                        if !plain.is_empty() && write_clipboard_plain_text(&plain) {
+                            let chars = plain.chars().count();
+                            DeviceAlertEvent {
+                                kind: island_core::state_machine::DeviceAlertKind::SystemGuard,
+                                title: "Clipboard → Plain Text".into(),
+                                subtitle: format!("{} karakter bersih siap Ctrl+V", chars),
+                                battery_percent: None,
+                                accent_hex: "#30D158".into(),
+                                duration_seconds: 2.8,
+                                timestamp_ms: ts,
+                            }
+                        } else {
+                            DeviceAlertEvent {
+                                kind: island_core::state_machine::DeviceAlertKind::SystemGuard,
+                                title: "Clipboard Kosong".into(),
+                                subtitle: "Tidak ada teks untuk dibersihkan".into(),
+                                battery_percent: None,
+                                accent_hex: "#FF9F0A".into(),
+                                duration_seconds: 2.6,
+                                timestamp_ms: ts,
+                            }
+                        }
+                    } else {
+                        DeviceAlertEvent {
+                            kind: island_core::state_machine::DeviceAlertKind::SystemGuard,
+                            title: "Bukan Teks".into(),
+                            subtitle: "Isi clipboard saat ini bukan teks".into(),
+                            battery_percent: None,
+                            accent_hex: "#FF9F0A".into(),
+                            duration_seconds: 2.6,
+                            timestamp_ms: ts,
+                        }
+                    };
+                    if let Ok(mut st) = shared.lock() {
+                        st.pending_alerts.push(alert);
+                    }
+                    dirty = true;
+                }
+                ServiceCommand::RestoreClipboardEntry(idx) => {
+                    if let Some(entry) = shelf.clipboard.get(idx).cloned() {
+                        let ok = if entry.is_image {
+                            entry
+                                .image_path
+                                .as_deref()
+                                .map(|p| write_clipboard_image_from_png(std::path::Path::new(p)))
+                                .unwrap_or(false)
+                        } else {
+                            write_clipboard_plain_text(&entry.text)
+                        };
+                        if ok {
+                            last_clip_seq = unsafe { GetClipboardSequenceNumber() };
+                            let ts = now_unix_ms();
+                            if let Ok(mut st) = shared.lock() {
+                                st.pending_alerts.push(DeviceAlertEvent {
+                                    kind: island_core::state_machine::DeviceAlertKind::SystemGuard,
+                                    title: if entry.is_image {
+                                        "Gambar Disalin".into()
+                                    } else {
+                                        "Plain Text Disalin".into()
+                                    },
+                                    subtitle: entry.text.replace('\n', " ").chars().take(48).collect(),
+                                    battery_percent: None,
+                                    accent_hex: "#38BDF8".into(),
+                                    duration_seconds: 2.4,
+                                    timestamp_ms: ts,
+                                });
+                            }
+                            dirty = true;
+                        }
+                    }
                 }
             }
         }
 
-        // 2. Drain Agent Named Pipe events
+        // 2. Drain Agent Named Pipe events (Multi-Session Hub)
         while let Ok(ev) = pipe_rx.try_recv() {
+            let ts = now_unix_ms();
             match ev {
-                AgentPipeEvent::Activity { is_active, summary } => {
+                AgentPipeEvent::Activity {
+                    session_id,
+                    agent_name,
+                    is_active,
+                    summary,
+                } => {
+                    upsert_pipe_agent(
+                        &mut pipe_agents,
+                        session_id,
+                        agent_name,
+                        summary,
+                        if is_active {
+                            AgentRunState::Running
+                        } else {
+                            AgentRunState::Done
+                        },
+                        ts,
+                    );
+                    let (any_active, headline) = summarize_pipe_agents(&pipe_agents);
+                    let merged = if hw_panel_open && hw_sub_tab == 2 {
+                        merge_agent_sessions(&pipe_agents, detect_running_ai_agent_windows())
+                    } else {
+                        pipe_agents.clone()
+                    };
                     if let Ok(mut st) = shared.lock() {
-                        st.is_agent_active = is_active;
-                        st.agent_summary = summary;
+                        st.is_agent_active = any_active;
+                        st.agent_summary = headline;
+                        st.agent_sessions = merged;
                     }
                     dirty = true;
                 }
                 AgentPipeEvent::ApprovalRequest {
+                    session_id,
                     view,
                     started_ms,
                     responder,
                 } => {
+                    upsert_pipe_agent(
+                        &mut pipe_agents,
+                        session_id.clone(),
+                        view.agent_name.clone(),
+                        format!("Izin: {}", view.tool_name),
+                        AgentRunState::WaitingApproval,
+                        started_ms,
+                    );
+                    let (_, headline) = summarize_pipe_agents(&pipe_agents);
+                    let merged = if hw_panel_open && hw_sub_tab == 2 {
+                        merge_agent_sessions(&pipe_agents, detect_running_ai_agent_windows())
+                    } else {
+                        pipe_agents.clone()
+                    };
                     if let Ok(mut st) = shared.lock() {
+                        st.is_agent_active = true;
+                        st.agent_summary = headline;
+                        st.agent_sessions = merged;
                         st.active_approval = Some(PendingApproval {
+                            session_id,
                             view,
                             started_ms,
                             responder,
                         });
+                    }
+                    dirty = true;
+                }
+                AgentPipeEvent::ApprovalExpired {
+                    session_id,
+                    started_ms,
+                } => {
+                    if let Some(existing) = pipe_agents.iter_mut().find(|a| a.id == session_id) {
+                        if existing.state == AgentRunState::WaitingApproval {
+                            existing.state = AgentRunState::Done;
+                            existing.summary = "Timeout izin".into();
+                            existing.updated_ms = ts;
+                        }
+                    }
+                    let (any_active, headline) = summarize_pipe_agents(&pipe_agents);
+                    let merged = if hw_panel_open && hw_sub_tab == 2 {
+                        merge_agent_sessions(&pipe_agents, detect_running_ai_agent_windows())
+                    } else {
+                        pipe_agents.clone()
+                    };
+                    if let Ok(mut st) = shared.lock() {
+                        if st
+                            .active_approval
+                            .as_ref()
+                            .map(|p| p.session_id == session_id && p.started_ms == started_ms)
+                            .unwrap_or(false)
+                        {
+                            st.active_approval = None;
+                        }
+                        st.is_agent_active = any_active;
+                        st.agent_summary = headline;
+                        st.agent_sessions = merged;
                     }
                     dirty = true;
                 }
@@ -608,14 +995,29 @@ fn services_worker_loop(
             }
             let seq = unsafe { GetClipboardSequenceNumber() };
             if seq != last_clip_seq {
-                last_clip_seq = seq;
                 if let Some(txt) = read_clipboard_text() {
+                    last_clip_seq = seq;
                     if shelf.record_clipboard_text(&txt) {
                         if let Ok(mut st) = shared.lock() {
                             st.clipboard_items = shelf.clipboard.clone();
                         }
                         dirty = true;
                     }
+                } else if let Some((w, h, png)) = read_clipboard_image_png() {
+                    last_clip_seq = seq;
+                    if shelf.record_clipboard_image(w, h, &png) {
+                        if let Ok(mut st) = shared.lock() {
+                            st.clipboard_items = shelf.clipboard.clone();
+                        }
+                        dirty = true;
+                    }
+                } else if unsafe {
+                    windows::Win32::System::DataExchange::IsClipboardFormatAvailable(13).is_err()
+                        && windows::Win32::System::DataExchange::IsClipboardFormatAvailable(8)
+                            .is_err()
+                } {
+                    // Non-text/non-DIB clipboard update (e.g. file drop list): advance seq cleanly
+                    last_clip_seq = seq;
                 }
             }
         }
@@ -665,14 +1067,24 @@ fn services_worker_loop(
             }
         }
 
-        // Privacy Consent + Power/BT alerts (~2.4s)
+        // Privacy Consent + Power/BT/VPN alerts + Virtual Desktops (~2.4s)
         if tick % 16 == 0 {
             let priv_snap = poll_privacy_consent();
             let alerts = hw.poll_device_alerts();
+            let vpn_snap = hw.snapshot.vpn.clone();
+            let vd_snap = poll_virtual_desktops();
 
             if let Ok(mut st) = shared.lock() {
                 if st.privacy != priv_snap {
                     st.privacy = priv_snap;
+                    dirty = true;
+                }
+                if st.hardware.vpn != vpn_snap {
+                    st.hardware.vpn = vpn_snap;
+                    dirty = true;
+                }
+                if st.virtual_desktops != vd_snap {
+                    st.virtual_desktops = vd_snap;
                     dirty = true;
                 }
                 if !alerts.is_empty() {
@@ -685,12 +1097,36 @@ fn services_worker_loop(
         // Hardware poll: fast (1.5s) when Hardware panel is open, lazy (6s) when idle
         let hw_interval = if hw_panel_open { 10 } else { 40 };
         if tick % hw_interval == 0 {
-            let snap = hw.poll_hardware();
+            let snap = hw.poll_hardware(hw_panel_open && hw_sub_tab == 0);
+            let app_audio = if hw_panel_open && hw_sub_tab == 1 {
+                Some(sample_app_audio_sessions(5))
+            } else {
+                None
+            };
+            let agents = if hw_panel_open && hw_sub_tab == 2 {
+                Some(merge_agent_sessions(
+                    &pipe_agents,
+                    detect_running_ai_agent_windows(),
+                ))
+            } else {
+                None
+            };
+            let vpn_changed = shared
+                .lock()
+                .ok()
+                .map(|st| st.hardware.vpn != snap.vpn)
+                .unwrap_or(false);
             if let Ok(mut st) = shared.lock() {
                 st.hardware = snap;
                 st.wifi_online = hw.wifi_online;
+                if let Some(a) = app_audio {
+                    st.app_audio_sessions = a;
+                }
+                if let Some(ag) = agents {
+                    st.agent_sessions = ag;
+                }
             }
-            if hw_panel_open {
+            if hw_panel_open || vpn_changed {
                 dirty = true;
             }
         }
@@ -756,4 +1192,276 @@ fn spawn_weather_fetch(
             busy_bg.store(false, Ordering::Release);
             post_ui_wake(hwnd_raw);
         });
+}
+
+fn spawn_clean_temp(
+    shared: &Arc<Mutex<ServiceSharedState>>,
+    busy: &Arc<AtomicBool>,
+    hwnd_raw: isize,
+) {
+    if busy.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let sh = shared.clone();
+    let busy_bg = busy.clone();
+    let _ = std::thread::Builder::new()
+        .name("island-clean-temp".into())
+        .spawn(move || {
+            let (removed, freed) = crate::services::ops_guard::clean_user_temp_dir();
+            let (disk_free_gb, disk_total_gb) = crate::services::ops_guard::poll_system_disk_gb();
+            let freed_mb = freed as f64 / (1024.0 * 1024.0);
+            let ts = now_unix_ms();
+            if let Ok(mut st) = sh.lock() {
+                if disk_total_gb > 0.1 {
+                    st.hardware.disk_free_gb = disk_free_gb;
+                    st.hardware.disk_total_gb = disk_total_gb;
+                }
+                st.pending_alerts.push(DeviceAlertEvent {
+                    kind: island_core::state_machine::DeviceAlertKind::SystemGuard,
+                    title: "Cache Temp Dibersihkan".into(),
+                    subtitle: format!(
+                        "{} item dihapus · {:.1} MB lega (C: {:.1} GB)",
+                        removed, freed_mb, disk_free_gb
+                    ),
+                    battery_percent: None,
+                    accent_hex: "#30D158".into(),
+                    duration_seconds: 3.8,
+                    timestamp_ms: ts,
+                });
+            }
+            busy_bg.store(false, Ordering::Release);
+            post_ui_wake(hwnd_raw);
+        });
+}
+
+fn spawn_screen_ocr(
+    shared: &Arc<Mutex<ServiceSharedState>>,
+    busy: &Arc<AtomicBool>,
+    hwnd_raw: isize,
+    x_px: i32,
+    y_px: i32,
+    w_px: i32,
+    h_px: i32,
+) {
+    if busy.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let sh = shared.clone();
+    let busy_bg = busy.clone();
+    if std::thread::Builder::new()
+        .name("island-ocr".into())
+        .spawn(move || {
+            let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
+            let ts = now_unix_ms();
+            let alert = match capture_screen_region_bgra(x_px, y_px, w_px, h_px) {
+                Some((w, h, bgra)) => match recognize_bgra_with_winrt_ocr(w, h, &bgra) {
+                    Ok(txt) if !txt.trim().is_empty() => {
+                        let _ = write_clipboard_plain_text(&txt);
+                        let lines = txt.lines().count();
+                        let preview: String = txt.replace('\n', " ").chars().take(52).collect();
+                        DeviceAlertEvent {
+                            kind: island_core::state_machine::DeviceAlertKind::SystemGuard,
+                            title: format!("OCR Tersalin ({} baris)", lines),
+                            subtitle: preview,
+                            battery_percent: None,
+                            accent_hex: "#30D158".into(),
+                            duration_seconds: 4.0,
+                            timestamp_ms: ts,
+                        }
+                    }
+                    Ok(_) => DeviceAlertEvent {
+                        kind: island_core::state_machine::DeviceAlertKind::SystemGuard,
+                        title: "OCR: Teks Tidak Terdeteksi".into(),
+                        subtitle: "Pilih area lebih besar atau kontras lebih jelas".into(),
+                        battery_percent: None,
+                        accent_hex: "#FF9F0A".into(),
+                        duration_seconds: 3.2,
+                        timestamp_ms: ts,
+                    },
+                    Err(e) => DeviceAlertEvent {
+                        kind: island_core::state_machine::DeviceAlertKind::SystemGuard,
+                        title: "Screen OCR Gagal".into(),
+                        subtitle: e,
+                        battery_percent: None,
+                        accent_hex: "#FF453A".into(),
+                        duration_seconds: 3.6,
+                        timestamp_ms: ts,
+                    },
+                },
+                None => DeviceAlertEvent {
+                    kind: island_core::state_machine::DeviceAlertKind::SystemGuard,
+                    title: "Area OCR Terlalu Kecil".into(),
+                    subtitle: "Tarik kotak minimal 8×8 piksel di sekitar teks".into(),
+                    battery_percent: None,
+                    accent_hex: "#FF9F0A".into(),
+                    duration_seconds: 2.8,
+                    timestamp_ms: ts,
+                },
+            };
+            if let Ok(mut st) = sh.lock() {
+                st.pending_alerts.push(alert);
+            }
+            busy_bg.store(false, Ordering::Release);
+            post_ui_wake(hwnd_raw);
+            if com_ok {
+                unsafe {
+                    CoUninitialize();
+                }
+            }
+        })
+        .is_err()
+    {
+        busy.store(false, Ordering::Release);
+    }
+}
+
+fn upsert_pipe_agent(
+    list: &mut Vec<AgentSessionItem>,
+    session_id: String,
+    agent_name: String,
+    summary: String,
+    state: AgentRunState,
+    now_ms: i64,
+) {
+    if let Some(existing) = list.iter_mut().find(|a| a.id == session_id) {
+        existing.name = agent_name;
+        existing.summary = summary;
+        existing.state = state;
+        existing.updated_ms = now_ms;
+    } else {
+        list.insert(
+            0,
+            AgentSessionItem {
+                id: session_id,
+                name: agent_name,
+                summary,
+                state,
+                hwnd: 0,
+                updated_ms: now_ms,
+            },
+        );
+    }
+    list.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms));
+    list.truncate(8);
+}
+
+fn summarize_pipe_agents(list: &[AgentSessionItem]) -> (bool, String) {
+    let active: Vec<&AgentSessionItem> = list
+        .iter()
+        .filter(|a| matches!(a.state, AgentRunState::Running | AgentRunState::WaitingApproval))
+        .collect();
+    if active.is_empty() {
+        return (false, String::new());
+    }
+    let lead = active[0];
+    let headline = if active.len() > 1 {
+        if lead.summary.is_empty() {
+            format!("{} Agents aktif · {}", active.len(), lead.name)
+        } else {
+            format!("{} Agents · {}", active.len(), lead.summary)
+        }
+    } else if lead.summary.is_empty() {
+        lead.name.clone()
+    } else {
+        format!("{} · {}", lead.name, lead.summary)
+    };
+    (true, headline)
+}
+
+fn merge_agent_sessions(
+    pipe_agents: &[AgentSessionItem],
+    win_agents: Vec<AgentSessionItem>,
+) -> Vec<AgentSessionItem> {
+    let mut out = pipe_agents.to_vec();
+    for w in win_agents {
+        if let Some(existing) = out
+            .iter_mut()
+            .find(|a| a.hwnd == 0 && a.name.eq_ignore_ascii_case(&w.name))
+        {
+            existing.hwnd = w.hwnd;
+            if existing.summary.is_empty() {
+                existing.summary = w.summary;
+            }
+        } else if !out.iter().any(|a| a.hwnd == w.hwnd && w.hwnd != 0) {
+            out.push(w);
+        }
+    }
+    out.sort_by(|a, b| {
+        let rank = |s: AgentRunState| match s {
+            AgentRunState::WaitingApproval => 0,
+            AgentRunState::Running => 1,
+            AgentRunState::Done => 2,
+            AgentRunState::Idle => 3,
+        };
+        rank(a.state)
+            .cmp(&rank(b.state))
+            .then_with(|| b.updated_ms.cmp(&a.updated_ms))
+    });
+    out.truncate(8);
+    out
+}
+
+#[derive(Clone, Copy)]
+enum VdOp {
+    Delta(i32),
+    ToIndex(usize),
+    Create,
+}
+
+fn spawn_virtual_desktop_op(
+    shared: &Arc<Mutex<ServiceSharedState>>,
+    busy: &Arc<AtomicBool>,
+    hwnd_raw: isize,
+    op: VdOp,
+) {
+    if busy.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let sh = shared.clone();
+    let b = busy.clone();
+    if std::thread::Builder::new()
+        .name("island-vd-switch".into())
+        .spawn(move || {
+            let cur = poll_virtual_desktops();
+            let wait_ms = match op {
+                VdOp::Delta(delta) => {
+                    let target = (cur.current_idx as i32 + delta)
+                        .clamp(0, cur.count.saturating_sub(1) as i32);
+                    let clamped_delta = target - cur.current_idx as i32;
+                    if clamped_delta != 0 {
+                        switch_virtual_desktop_delta(clamped_delta);
+                        90
+                    } else {
+                        0
+                    }
+                }
+                VdOp::ToIndex(target_idx) => {
+                    let target = target_idx.min(cur.count.saturating_sub(1)) as i32;
+                    let delta = target - cur.current_idx as i32;
+                    if delta != 0 {
+                        switch_virtual_desktop_delta(delta);
+                        90
+                    } else {
+                        0
+                    }
+                }
+                VdOp::Create => {
+                    create_virtual_desktop();
+                    130
+                }
+            };
+            if wait_ms > 0 {
+                std::thread::sleep(Duration::from_millis(wait_ms));
+            }
+            let vd = poll_virtual_desktops();
+            if let Ok(mut st) = sh.lock() {
+                st.virtual_desktops = vd;
+            }
+            post_ui_wake(hwnd_raw);
+            b.store(false, Ordering::Release);
+        })
+        .is_err()
+    {
+        busy.store(false, Ordering::Release);
+    }
 }

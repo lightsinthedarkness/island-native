@@ -1,11 +1,17 @@
+use crate::services::launcher::query_process_exe_path;
+use crate::services::ops_guard::{display_proc_stem, normalize_proc_stem};
 use crate::system::{now_unix_ms, to_wide};
 use island_core::state_machine::{HudEvent, HudKind};
-use windows::core::{PCSTR, PCWSTR};
-use windows::Win32::Foundation::{BOOL, HANDLE, HMODULE, POINT};
+use island_core::AppAudioSession;
+use std::collections::HashMap;
+use windows::core::{Interface, PCSTR, PCWSTR};
+use windows::Win32::Foundation::{BOOL, HANDLE, HMODULE, POINT, S_OK};
 use windows::Win32::Graphics::Gdi::{HMONITOR, MonitorFromPoint, MONITOR_DEFAULTTOPRIMARY};
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{
-    eCapture, eCommunications, eMultimedia, eRender, IMMDeviceEnumerator, MMDeviceEnumerator,
+    eCapture, eCommunications, eMultimedia, eRender, AudioSessionStateActive,
+    AudioSessionStateExpired, IAudioSessionControl2, IAudioSessionManager2, IMMDeviceEnumerator,
+    ISimpleAudioVolume, MMDeviceEnumerator,
 };
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
@@ -284,4 +290,216 @@ impl AudioHudController {
             timestamp_ms: now_unix_ms(),
         }
     }
+}
+
+fn resolve_session_app_name(pid: u32) -> String {
+    let exe = query_process_exe_path(pid);
+    if !exe.is_empty() {
+        display_proc_stem(&exe)
+    } else {
+        format!("PID {}", pid)
+    }
+}
+
+/// Enumerate per-application audio sessions on the default render endpoint (`IAudioSessionManager2`).
+/// Lazy helper intended to be called ONLY while the Control Center `Audio App` view is visible.
+pub fn sample_app_audio_sessions(limit: usize) -> Vec<AppAudioSession> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let mut grouped: HashMap<String, AppAudioSession> = HashMap::new();
+    unsafe {
+        let Ok(enumerator): windows::core::Result<IMMDeviceEnumerator> =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+        else {
+            return Vec::new();
+        };
+        let Ok(dev) = enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) else {
+            return Vec::new();
+        };
+        let Ok(mgr) = dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else {
+            return Vec::new();
+        };
+        let Ok(session_enum) = mgr.GetSessionEnumerator() else {
+            return Vec::new();
+        };
+        let count = session_enum.GetCount().unwrap_or(0).clamp(0, 64);
+        for i in 0..count {
+            let Ok(ctrl) = session_enum.GetSession(i) else {
+                continue;
+            };
+            let state = ctrl.GetState().ok();
+            if state == Some(AudioSessionStateExpired) {
+                continue;
+            }
+            let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() else {
+                continue;
+            };
+            if ctrl2.IsSystemSoundsSession() == S_OK {
+                continue;
+            }
+            let pid = ctrl2.GetProcessId().unwrap_or(0);
+            if pid == 0 {
+                continue;
+            }
+            let name = resolve_session_app_name(pid);
+            if name.is_empty() {
+                continue;
+            }
+            let Ok(svol) = ctrl.cast::<ISimpleAudioVolume>() else {
+                continue;
+            };
+            let vol_pct = (svol.GetMasterVolume().unwrap_or(1.0) * 100.0)
+                .round()
+                .clamp(0.0, 100.0) as i32;
+            let muted = svol.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+            let is_active = state == Some(AudioSessionStateActive);
+
+            let key = normalize_proc_stem(&name);
+            grouped
+                .entry(key)
+                .and_modify(|e| {
+                    e.is_active |= is_active;
+                    if is_active {
+                        e.volume_percent = vol_pct;
+                        e.is_muted = muted;
+                    }
+                })
+                .or_insert(AppAudioSession {
+                    pid,
+                    name,
+                    volume_percent: vol_pct,
+                    is_muted: muted,
+                    is_active,
+                });
+        }
+    }
+    let mut out: Vec<AppAudioSession> = grouped.into_values().collect();
+    out.sort_by(|a, b| {
+        b.is_active
+            .cmp(&a.is_active)
+            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+    });
+    out.truncate(limit);
+    out
+}
+
+/// Toggle mute on all live audio sessions matching `app_name` (case-insensitive normalized stem).
+/// Prefers active session state when deciding the flip direction to stay in sync with the UI row.
+pub fn toggle_app_audio_mute(app_name: &str) -> bool {
+    let target = normalize_proc_stem(app_name);
+    if target.is_empty() {
+        return false;
+    }
+    let mut changed = false;
+    unsafe {
+        let Ok(enumerator): windows::core::Result<IMMDeviceEnumerator> =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+        else {
+            return false;
+        };
+        let Ok(dev) = enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) else {
+            return false;
+        };
+        let Ok(mgr) = dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else {
+            return false;
+        };
+        let Ok(session_enum) = mgr.GetSessionEnumerator() else {
+            return false;
+        };
+        let count = session_enum.GetCount().unwrap_or(0).clamp(0, 64);
+        let mut matched: Vec<(ISimpleAudioVolume, bool, bool)> = Vec::new();
+        for i in 0..count {
+            let Ok(ctrl) = session_enum.GetSession(i) else { continue };
+            let state = ctrl.GetState().ok();
+            if state == Some(AudioSessionStateExpired) {
+                continue;
+            }
+            let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() else { continue };
+            if ctrl2.IsSystemSoundsSession() == S_OK {
+                continue;
+            }
+            let pid = ctrl2.GetProcessId().unwrap_or(0);
+            if pid == 0 {
+                continue;
+            }
+            if normalize_proc_stem(&resolve_session_app_name(pid)) != target {
+                continue;
+            }
+            if let Ok(svol) = ctrl.cast::<ISimpleAudioVolume>() {
+                let muted = svol.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+                let is_active = state == Some(AudioSessionStateActive);
+                matched.push((svol, is_active, muted));
+            }
+        }
+        if matched.is_empty() {
+            return false;
+        }
+        let current_muted = matched
+            .iter()
+            .find(|(_, active, _)| *active)
+            .or_else(|| matched.first())
+            .map(|(_, _, m)| *m)
+            .unwrap_or(false);
+        let next_mute = !current_muted;
+        for (svol, _, _) in matched {
+            if svol.SetMute(next_mute, std::ptr::null()).is_ok() {
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+/// Set scalar volume (0..=100) on all live audio sessions matching `app_name` (unmutes if pct > 0).
+pub fn set_app_audio_volume_percent(app_name: &str, pct: i32) -> bool {
+    let target = normalize_proc_stem(app_name);
+    if target.is_empty() {
+        return false;
+    }
+    let scalar = (pct.clamp(0, 100) as f32) / 100.0;
+    let mut changed = false;
+    unsafe {
+        let Ok(enumerator): windows::core::Result<IMMDeviceEnumerator> =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+        else {
+            return false;
+        };
+        let Ok(dev) = enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) else {
+            return false;
+        };
+        let Ok(mgr) = dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else {
+            return false;
+        };
+        let Ok(session_enum) = mgr.GetSessionEnumerator() else {
+            return false;
+        };
+        let count = session_enum.GetCount().unwrap_or(0).clamp(0, 64);
+        for i in 0..count {
+            let Ok(ctrl) = session_enum.GetSession(i) else { continue };
+            if ctrl.GetState().ok() == Some(AudioSessionStateExpired) {
+                continue;
+            }
+            let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() else { continue };
+            if ctrl2.IsSystemSoundsSession() == S_OK {
+                continue;
+            }
+            let pid = ctrl2.GetProcessId().unwrap_or(0);
+            if pid == 0 {
+                continue;
+            }
+            if normalize_proc_stem(&resolve_session_app_name(pid)) != target {
+                continue;
+            }
+            if let Ok(svol) = ctrl.cast::<ISimpleAudioVolume>() {
+                if pct > 0 {
+                    let _ = svol.SetMute(false, std::ptr::null());
+                }
+                if svol.SetMasterVolume(scalar, std::ptr::null()).is_ok() {
+                    changed = true;
+                }
+            }
+        }
+    }
+    changed
 }

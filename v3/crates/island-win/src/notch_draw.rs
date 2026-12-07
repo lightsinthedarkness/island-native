@@ -13,7 +13,10 @@ use island_core::state_machine::{
     ChatMessageLine, DeviceAlertEvent, DeviceAlertKind, HudEvent, HudKind, IslandSurface,
     NotificationItem, UnreadChatEntry,
 };
-use island_core::{ClipboardEntry, HardwareSnapshot, MediaSnapshot, ShelfFileItem, TodoItem, WeatherSnapshot};
+use island_core::{
+    AgentSessionItem, AppAudioSession, ClipboardEntry, HardwareSnapshot, MediaSnapshot,
+    ShelfFileItem, TodoItem, VirtualDesktopSnapshot, WeatherSnapshot,
+};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::{ID2D1RenderTarget, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE};
 
@@ -62,6 +65,16 @@ pub struct NotchHitMap {
     pub ctrl_mute_btn: RectF,
     pub ctrl_snip_btn: RectF,
     pub ctrl_settings_btn: RectF,
+    pub ctrl_remote_btn: RectF,
+    pub ctrl_clean_temp_btn: RectF,
+    pub hw_sub_tabs: Vec<(u8, RectF)>,
+    pub vd_prev_btn: RectF,
+    pub vd_next_btn: RectF,
+    pub vd_new_btn: RectF,
+    pub hw_kill_btns: Vec<(String, RectF)>,
+    pub app_audio_mute_btns: Vec<(String, RectF)>,
+    pub app_audio_vol_bars: Vec<(String, RectF)>,
+    pub agent_focus_btns: Vec<(isize, String, RectF)>,
     // Focus
     pub focus_toggle: RectF,
     pub focus_reset: RectF,
@@ -75,8 +88,12 @@ pub struct NotchHitMap {
     pub shelf_qr_btns: Vec<(usize, RectF)>,
     pub shelf_qr_copy: RectF,
     pub shelf_qr_close: RectF,
+    pub clip_search_box: RectF,
+    pub clip_ocr_btn: RectF,
+    pub clip_plain_btn: RectF,
     pub clip_rows: Vec<(usize, RectF)>,
     pub clip_pin_btns: Vec<(usize, RectF)>,
+    pub clip_obs_btns: Vec<(usize, RectF)>,
     // Calendar & Todo
     pub cal_prev: RectF,
     pub cal_next: RectF,
@@ -153,6 +170,11 @@ pub struct NotchViewState {
     pub weather_temp_text: String,
     pub weather: WeatherSnapshot,
     pub hardware: HardwareSnapshot,
+    pub hw_sub_tab: u8,
+    pub app_audio_sessions: Vec<AppAudioSession>,
+    pub agent_sessions: Vec<AgentSessionItem>,
+    pub virtual_desktops: VirtualDesktopSnapshot,
+    pub confirm_kill_proc: Option<String>,
     pub media: MediaSnapshot,
     pub media_accent_hex: String,
     pub current_lyric: String,
@@ -169,6 +191,7 @@ pub struct NotchViewState {
     pub reply_input: TextInputState,
     pub cmd_input: TextInputState,
     pub todo_input: TextInputState,
+    pub clip_search_input: TextInputState,
     pub cmd_results: Vec<CommandResult>,
     pub cmd_selected: usize,
     pub shelf_show_clipboard: bool,
@@ -227,6 +250,11 @@ impl Default for NotchViewState {
             weather_temp_text: "29°".into(),
             weather: WeatherSnapshot::default(),
             hardware: HardwareSnapshot::default(),
+            hw_sub_tab: 0,
+            app_audio_sessions: Vec::new(),
+            agent_sessions: Vec::new(),
+            virtual_desktops: VirtualDesktopSnapshot::default(),
+            confirm_kill_proc: None,
             media: MediaSnapshot::default(),
             media_accent_hex: "#0A84FF".into(),
             current_lyric: String::new(),
@@ -243,6 +271,7 @@ impl Default for NotchViewState {
             reply_input: TextInputState::default(),
             cmd_input: TextInputState::default(),
             todo_input: TextInputState::default(),
+            clip_search_input: TextInputState::default(),
             cmd_results: Vec::new(),
             cmd_selected: 0,
             shelf_show_clipboard: false,
@@ -594,6 +623,12 @@ fn draw_idle_pill(
         } else if mic_live {
             fill_circle(rt, dot_x, rect.mid_y(), 3.6, color_rgba(255, 159, 10, 0.28 * ca));
             fill_circle(rt, dot_x, rect.mid_y(), 2.4, color_rgba(255, 159, 10, ca));
+        } else if v.hardware.has_guard_warning() {
+            fill_circle(rt, dot_x, rect.mid_y(), 3.8, color_rgba(255, 69, 58, 0.28 * ca));
+            fill_circle(rt, dot_x, rect.mid_y(), 2.4, color_rgba(255, 159, 10, ca));
+        } else if v.hardware.vpn.any_active() {
+            fill_circle(rt, dot_x, rect.mid_y(), 3.4, color_rgba(56, 189, 248, 0.24 * ca));
+            fill_circle(rt, dot_x, rect.mid_y(), 2.3, color_rgba(56, 189, 248, 0.96 * ca));
         } else {
             fill_circle(rt, dot_x, rect.mid_y(), 2.2, color_rgba(48, 209, 88, 0.85 * ca));
         }
@@ -701,13 +736,53 @@ fn draw_hover_peek(
         ctx.draw_text(
             rt,
             weather_str,
-            RectF::new(rect.left + 114.0, rect.top, rect.left + 164.0, rect.bottom),
-            13.0,
+            RectF::new(rect.left + 111.0, rect.top, rect.left + 144.0, rect.bottom),
+            12.5,
             false,
             color_rgba(152, 152, 157, ca),
             ALIGN_LEFT,
             true,
         );
+        let vpn_badge = v.hardware.vpn.short_badge();
+        if !vpn_badge.is_empty() {
+            let vp = RectF::new(
+                rect.right - 116.0,
+                rect.mid_y() - 9.5,
+                rect.right - 71.0,
+                rect.mid_y() + 9.5,
+            );
+            fill_rounded_rect(rt, vp, 9.5, color_rgba(56, 189, 248, 0.18 * ca));
+            stroke_rounded_rect(rt, vp, 9.5, 0.8, color_rgba(56, 189, 248, 0.55 * ca));
+            ctx.draw_text(
+                rt,
+                &vpn_badge,
+                vp,
+                9.5,
+                true,
+                color_rgba(186, 230, 253, ca),
+                ALIGN_CENTER,
+                true,
+            );
+        } else if v.hardware.is_disk_low() {
+            let dp = RectF::new(
+                rect.right - 116.0,
+                rect.mid_y() - 9.5,
+                rect.right - 71.0,
+                rect.mid_y() + 9.5,
+            );
+            fill_rounded_rect(rt, dp, 9.5, color_rgba(255, 159, 10, 0.20 * ca));
+            stroke_rounded_rect(rt, dp, 9.5, 0.8, color_rgba(255, 159, 10, 0.55 * ca));
+            ctx.draw_text(
+                rt,
+                &format!("C:{:.0}G", v.hardware.disk_free_gb),
+                dp,
+                9.5,
+                true,
+                color_rgba(255, 214, 10, ca),
+                ALIGN_CENTER,
+                true,
+            );
+        }
     }
 
     let bat_pill = RectF::new(
@@ -1408,6 +1483,9 @@ fn draw_device_alert(
         DeviceAlertKind::BluetoothConnected | DeviceAlertKind::BluetoothDisconnected => "\u{E702}",
         DeviceAlertKind::ChargerConnected | DeviceAlertKind::BatteryFull => "\u{E83E}",
         DeviceAlertKind::BatteryLow => "\u{E850}",
+        DeviceAlertKind::VpnConnected => "\u{E72E}",
+        DeviceAlertKind::VpnDisconnected => "\u{E785}",
+        DeviceAlertKind::SystemGuard => "\u{E9D9}",
         _ => "\u{E83F}",
     };
     ctx.draw_glyph(rt, glyph, badge, 14.5, color_hex(&alert.accent_hex, ca));

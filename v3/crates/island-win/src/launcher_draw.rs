@@ -98,9 +98,9 @@ pub fn draw_launcher_frame(
     if v.input.text.is_empty() {
         ctx.draw_text(
             rt,
-            "Cari aplikasi, hitung (24*8), '> perintah', atau aksi tiling…",
+            "Cari jendela (@), RDP/SSH, '+ catatan Obsidian', '> cmd'…",
             text_r,
-            15.0,
+            14.2,
             false,
             color_rgba(148, 163, 184, 0.72),
             ALIGN_LEFT,
@@ -179,12 +179,12 @@ pub fn draw_launcher_frame(
         None,
     );
 
-    // Filter tabs row (Semua | Aplikasi | Tiling | Sistem)
+    // Filter tabs row (Semua | Jendela | Remote | Aplikasi | Sistem)
     let tab_y = sep_y + 10.0;
-    let tabs = ["Semua", "Aplikasi", "Tiling", "Sistem"];
+    let tabs = ["Semua", "Jendela", "Remote", "Aplikasi", "Sistem"];
     let mut tx = panel.left + 18.0;
     for (idx, lbl) in tabs.iter().enumerate() {
-        let tw = (ctx.measure_text_width(lbl, 11.0, true) + 22.0).max(58.0);
+        let tw = (ctx.measure_text_width(lbl, 11.0, true) + 20.0).max(54.0);
         let tr = RectF::new(tx, tab_y, tx + tw, tab_y + 24.0);
         hits.filter_tabs.push((idx, tr));
         let active = idx == v.filter_idx;
@@ -239,7 +239,8 @@ pub fn draw_launcher_frame(
             false,
         );
     } else {
-        for (idx, item) in v.results.iter().take(5).enumerate() {
+        let win_start = v.selected.saturating_sub(4);
+        for (idx, item) in v.results.iter().enumerate().skip(win_start).take(5) {
             let row = RectF::new(panel.left + 14.0, ry, split_x - 12.0, ry + 42.0);
             hits.result_rows.push((idx, row));
             let sel = idx == v.selected;
@@ -339,18 +340,13 @@ pub fn draw_launcher_frame(
     let q_top = body_top + 144.0;
     let cw = (ins_r - ins_l - 8.0) * 0.5;
     let ch = 36.0_f32;
-    let tile_lbl = if v.tiling_enabled {
-        format!("Tiling: {}", v.tiling_layout.label())
-    } else {
-        "Tiling: Off".into()
-    };
-    let chips: [(String, &str); 4] = [
-        (tile_lbl, "tile:toggle"),
-        ("Putar Layout".into(), "tile:cycle"),
-        ("Sync Aksen".into(), "sys:sync_accent"),
-        ("Kunci Layar".into(), "power:lock"),
+    let chips: [(&str, &str, bool); 4] = [
+        ("Remote RDP/SSH", "tab:remote", v.filter_idx == 2),
+        ("Jendela Aktif", "tab:windows", v.filter_idx == 1),
+        ("Screen OCR", "sys:screen_ocr", false),
+        ("Bersihkan Temp", "sys:clean_temp", false),
     ];
-    for (i, (label, act)) in chips.iter().enumerate() {
+    for (i, (label, act, highlighted)) in chips.iter().enumerate() {
         let r = i / 2;
         let c = i % 2;
         let cr = RectF::new(
@@ -360,12 +356,11 @@ pub fn draw_launcher_frame(
             q_top + r as f32 * (ch + 8.0) + ch,
         );
         hits.quick_chips.push(((*act).to_string(), cr));
-        let highlighted = i == 0 && v.tiling_enabled;
         fill_rounded_rect(
             rt,
             cr,
             11.0,
-            if highlighted {
+            if *highlighted {
                 color_hex(accent, 0.24)
             } else {
                 color_hex(&v.theme.card_hex, 0.90)
@@ -377,7 +372,7 @@ pub fn draw_launcher_frame(
             cr,
             10.5,
             true,
-            if highlighted {
+            if *highlighted {
                 color_hex(accent, 1.0)
             } else {
                 color_hex(&v.theme.text_hex, 0.90)
@@ -402,7 +397,7 @@ pub fn draw_launcher_frame(
     fill_circle(rt, panel.left + 22.0, foot_y + 9.0, 3.0, color_hex(accent, 0.9));
     ctx.draw_text(
         rt,
-        "Enter Buka  ·  Tab Filter  ·  Alt+Shift+T Tiling  ·  Esc Tutup",
+        "Enter Buka  ·  Tab Filter  ·  @ Jendela  ·  + Obsidian  ·  Esc Tutup",
         RectF::new(panel.left + 32.0, foot_y, panel.right - 18.0, foot_y + 18.0),
         10.0,
         false,
@@ -431,6 +426,9 @@ fn draw_entry_icon(
         }
     }
     let (glyph, tint) = match item.category {
+        LauncherCategory::Window => ("\u{E737}", "#38BDF8"),
+        LauncherCategory::Remote => ("\u{E7F4}", "#30D158"),
+        LauncherCategory::Note => ("\u{E70B}", "#BF5AF2"),
         LauncherCategory::App => ("\u{E71D}", accent),
         LauncherCategory::Tiling => ("\u{F0E2}", "#30D158"),
         LauncherCategory::System => ("\u{E713}", "#BF5AF2"),

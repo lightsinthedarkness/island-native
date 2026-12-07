@@ -95,6 +95,9 @@ pub enum DeviceAlertKind {
     BatteryLow,
     BatteryFull,
     WellnessReminder,
+    VpnConnected,
+    VpnDisconnected,
+    SystemGuard,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1115,12 +1118,12 @@ impl DynamicIslandStateMachine {
             IslandSurface::NotifCompact => IslandShape::new(300.0, 34.0, 17.0, split),
             IslandSurface::MediaPanel => IslandShape::new(440.0, 208.0, palette.card_radius, false),
             IslandSurface::HardwarePanel => {
-                IslandShape::new(468.0, 252.0, palette.card_radius, false)
+                IslandShape::new(476.0, 354.0, palette.card_radius, false)
             }
             IslandSurface::FocusTimerPanel => {
                 IslandShape::new(440.0, 198.0, palette.card_radius, false)
             }
-            IslandSurface::ShelfPanel => IslandShape::new(460.0, 224.0, palette.card_radius, false),
+            IslandSurface::ShelfPanel => IslandShape::new(472.0, 268.0, palette.card_radius, false),
             IslandSurface::CalendarPanel => {
                 IslandShape::new(468.0, 274.0, palette.card_radius, false)
             }

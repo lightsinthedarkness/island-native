@@ -6,9 +6,11 @@ mod desktop_widget;
 mod dock;
 mod launcher_ui;
 mod lock_screen;
+mod ocr_overlay;
 mod render_test;
 mod settings_ui;
 mod smoke_test;
+mod snap_overlay;
 
 use desktop_anim::DesktopAnimHost;
 use desktop_notes::{DesktopNotesAction, DesktopNotesHost};
@@ -16,9 +18,11 @@ use desktop_widget::{DesktopWidgetAction, DesktopWidgetHost};
 use dock::{DockAction, DockController};
 use launcher_ui::{LauncherAction, LauncherWindowHost};
 use lock_screen::{LockScreenAction, LockScreenController};
+use ocr_overlay::OcrOverlayHost;
 use settings_ui::{
     SettingsWindowEvent, SettingsWindowHost, TgLoginWindowEvent, TgLoginWindowHost,
 };
+use snap_overlay::SnapPreviewOverlay;
 
 use island_core::bot::BotCompanionState;
 use island_core::command_palette::{evaluate_commands, CommandKind, DockAppItem as CmdDockApp};
@@ -26,7 +30,7 @@ use island_core::geometry::{
     compute_notch_top_y, effective_auto_tuck_pill, is_point_inside_island,
     should_auto_tuck_on_cursor_away, should_wake_from_top_edge,
 };
-use island_core::launcher_index::IndexedApp;
+use island_core::launcher_index::{IndexedApp, IndexedWindow};
 use island_core::parsers::{compute_seek_position_sec, create_wellness_reminder};
 use island_core::settings::AppSettings;
 use island_core::spring::{AnimatedNotchGeometry, NotchSpring};
@@ -38,9 +42,10 @@ use island_win::notch_draw::{draw_notch_frame, NotchHitMap, NotchViewState};
 use island_win::services::agent_pipe::AgentDecision;
 use island_win::services::http::url_encode;
 use island_win::services::launcher::{
-    focus_or_launch_notification_app, launch_app, open_shell_uri, set_startup_enabled,
-    snapshot_dock_apps,
+    enumerate_visible_windows, focus_hwnd, focus_or_launch_notification_app, launch_app,
+    open_shell_uri, set_startup_enabled, snapshot_dock_apps,
 };
+use island_win::services::ops_guard::{launch_remote_target, scan_remote_targets};
 use island_win::services::sfx::{play_alert_chime, play_click};
 use island_win::services::shelf_share::pick_file_dialog;
 use island_win::services::td_ipc::{
@@ -55,6 +60,10 @@ use island_win::services::wallpaper::{
     run_shell_command, scan_start_menu_apps, set_desktop_icons_hidden, set_keep_awake,
     set_windows_lockscreen_wallpaper, set_windows_wallpaper, stylize_ghibli_painterly_png,
     toggle_foreground_always_on_top, WallpaperAccentWatcher,
+};
+use island_win::services::workspace_ops::{
+    apply_snap_zone_to_hwnd, focus_agent_session_window, get_monitor_work_rect_for_point,
+    is_snappable_user_window,
 };
 use island_win::services::{ServiceCommand, ServiceRuntime, WM_SERVICE_UPDATE};
 use island_win::system::{
@@ -101,7 +110,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 const CANVAS_W_DIP: u32 = 540;
-const CANVAS_H_DIP: u32 = 320;
+const CANVAS_H_DIP: u32 = 392;
 
 const TIMER_LOGIC_ID: usize = 1;
 const TIMER_ANIM_ID: usize = 2;
@@ -119,6 +128,7 @@ const HK_PIN_TOP: i32 = 9011;
 const HK_KEEP_AWAKE: i32 = 9012;
 const HK_COLOR_PICK: i32 = 9013;
 const HK_LOCK_SCREEN: i32 = 9014;
+const HK_SCREEN_OCR: i32 = 9015;
 
 const WM_CLI_COMMAND: u32 = WM_APP + 88;
 const CLI_TILE_TOGGLE: usize = 1;
@@ -143,6 +153,7 @@ enum ActiveField {
     Reply,
     Command,
     Todo,
+    ClipSearch,
 }
 
 struct AppState {
@@ -163,6 +174,15 @@ struct AppState {
     desktop_anim: Option<DesktopAnimHost>,
     lock_screen: LockScreenController,
     launcher_win: Option<LauncherWindowHost>,
+    ocr_overlay: Option<OcrOverlayHost>,
+    pending_ocr_rect: Option<((i32, i32, i32, i32), i64)>,
+    snap_overlay: Option<SnapPreviewOverlay>,
+    drag_track_hwnd: isize,
+    drag_start_rect: Option<(i32, i32, i32, i32)>,
+    drag_started_zoomed: bool,
+    drag_confirmed_move: bool,
+    drag_active_zone: Option<island_core::SnapZoneKind>,
+    drag_active_work: Option<island_core::ScreenRectI>,
     settings_win: Option<SettingsWindowHost>,
     tg_login_win: Option<TgLoginWindowHost>,
     tiling: TilingManager,
@@ -194,6 +214,7 @@ struct AppState {
     last_clock: String,
     last_fft_needed: bool,
     last_hw_open: bool,
+    confirm_kill_until_ms: i64,
     approval_started_ms: i64,
     last_login_intro_ms: i64,
     idle_lock_triggered: bool,
@@ -206,6 +227,16 @@ struct AppState {
 
 impl AppState {
     fn sync_target_shape(&mut self) {
+        // Defensively blur hidden inline inputs when leaving their owning surface
+        let surf = self.sm.current_surface;
+        if (self.view.clip_search_input.focused
+            && (surf != IslandSurface::ShelfPanel || !self.view.shelf_show_clipboard))
+            || (self.view.todo_input.focused && surf != IslandSurface::CalendarPanel)
+            || (self.view.cmd_input.focused && surf != IslandSurface::CommandBar)
+            || (self.view.reply_input.focused && surf != IslandSurface::NotifExpanded)
+        {
+            self.set_active_field(ActiveField::None);
+        }
         let shape = self.sm.compute_shape(&self.settings);
         self.geom.set_target(
             shape.width,
@@ -228,7 +259,7 @@ impl AppState {
                     self.sm.current_surface,
                     IslandSurface::MediaPill | IslandSurface::MediaPanel | IslandSurface::HoverPeek
                 ));
-        let hw_open = lock_open || self.sm.current_surface == IslandSurface::HardwarePanel;
+        let hw_open = self.sm.current_surface == IslandSurface::HardwarePanel;
         if let Some(svc) = &self.services {
             if fft_needed != self.last_fft_needed {
                 self.last_fft_needed = fft_needed;
@@ -298,6 +329,9 @@ impl AppState {
             self.view.notif_history = st.notif_history.clone();
             self.view.is_agent_active = st.is_agent_active;
             self.view.agent_summary = st.agent_summary.clone();
+            self.view.agent_sessions = st.agent_sessions.clone();
+            self.view.app_audio_sessions = st.app_audio_sessions.clone();
+            self.view.virtual_desktops = st.virtual_desktops;
             self.td_status = st.td_status.clone();
 
             if let Some(ap) = &st.active_approval {
@@ -492,7 +526,10 @@ impl AppState {
     }
 
     fn is_typing(&self) -> bool {
-        self.view.reply_input.focused || self.view.cmd_input.focused || self.view.todo_input.focused
+        self.view.reply_input.focused
+            || self.view.cmd_input.focused
+            || self.view.todo_input.focused
+            || self.view.clip_search_input.focused
     }
 
     fn set_active_field(&mut self, field: ActiveField) {
@@ -500,10 +537,12 @@ impl AppState {
         self.view.reply_input.blur();
         self.view.cmd_input.blur();
         self.view.todo_input.blur();
+        self.view.clip_search_input.blur();
         match field {
             ActiveField::Reply => self.view.reply_input.focus(now),
             ActiveField::Command => self.view.cmd_input.focus(now),
             ActiveField::Todo => self.view.todo_input.focus(now),
+            ActiveField::ClipSearch => self.view.clip_search_input.focus(now),
             ActiveField::None => {}
         }
         let active = self.is_typing();
@@ -849,6 +888,118 @@ impl AppState {
             open_shell_uri("ms-screenclip:");
             return;
         }
+        if !self.hits.ctrl_remote_btn.is_empty()
+            && self.hits.ctrl_remote_btn.contains(x_dip, y_dip)
+        {
+            play_click(self.settings.sfx_enabled);
+            self.sm.open_panel(0, now_ms);
+            self.sync_target_shape();
+            self.render_now();
+            self.open_atelier_lens_with_filter(2);
+            return;
+        }
+        if !self.hits.ctrl_clean_temp_btn.is_empty()
+            && self.hits.ctrl_clean_temp_btn.contains(x_dip, y_dip)
+        {
+            play_click(self.settings.sfx_enabled);
+            self.send_svc(ServiceCommand::CleanTempCache);
+            return;
+        }
+        for &(tab_id, r) in &self.hits.hw_sub_tabs.clone() {
+            if r.contains(x_dip, y_dip) {
+                play_click(self.settings.sfx_enabled);
+                self.view.hw_sub_tab = tab_id;
+                self.view.confirm_kill_proc = None;
+                self.send_svc(ServiceCommand::SetHwSubTab(tab_id));
+                self.render_now();
+                return;
+            }
+        }
+        if !self.hits.vd_prev_btn.is_empty() && self.hits.vd_prev_btn.contains(x_dip, y_dip) {
+            play_click(self.settings.sfx_enabled);
+            self.send_svc(ServiceCommand::SwitchVirtualDesktop(-1));
+            return;
+        }
+        if !self.hits.vd_next_btn.is_empty() && self.hits.vd_next_btn.contains(x_dip, y_dip) {
+            play_click(self.settings.sfx_enabled);
+            self.send_svc(ServiceCommand::SwitchVirtualDesktop(1));
+            return;
+        }
+        if !self.hits.vd_new_btn.is_empty() && self.hits.vd_new_btn.contains(x_dip, y_dip) {
+            play_click(self.settings.sfx_enabled);
+            self.send_svc(ServiceCommand::CreateVirtualDesktop);
+            return;
+        }
+        for (app_name, r) in self.hits.app_audio_mute_btns.clone() {
+            if r.contains(x_dip, y_dip) {
+                play_click(self.settings.sfx_enabled);
+                if let Some(s) = self
+                    .view
+                    .app_audio_sessions
+                    .iter_mut()
+                    .find(|a| a.name.eq_ignore_ascii_case(&app_name))
+                {
+                    s.is_muted = !s.is_muted;
+                }
+                self.send_svc(ServiceCommand::ToggleAppAudioMute(app_name));
+                self.render_now();
+                return;
+            }
+        }
+        for (app_name, r) in self.hits.app_audio_vol_bars.clone() {
+            if r.contains(x_dip, y_dip) {
+                let pct = (((x_dip - r.left) / r.width().max(1.0)) * 100.0)
+                    .round()
+                    .clamp(0.0, 100.0) as i32;
+                if let Some(s) = self
+                    .view
+                    .app_audio_sessions
+                    .iter_mut()
+                    .find(|a| a.name.eq_ignore_ascii_case(&app_name))
+                {
+                    s.volume_percent = pct;
+                    if pct > 0 {
+                        s.is_muted = false;
+                    }
+                }
+                self.send_svc(ServiceCommand::SetAppAudioVolume {
+                    app_name,
+                    percent: pct,
+                });
+                self.render_now();
+                return;
+            }
+        }
+        for (hwnd_raw, name, r) in self.hits.agent_focus_btns.clone() {
+            if r.contains(x_dip, y_dip) {
+                play_click(self.settings.sfx_enabled);
+                focus_agent_session_window(hwnd_raw, &name);
+                return;
+            }
+        }
+        for (proc_name, r) in self.hits.hw_kill_btns.clone() {
+            if r.contains(x_dip, y_dip) {
+                play_click(self.settings.sfx_enabled);
+                let already_armed = self
+                    .view
+                    .confirm_kill_proc
+                    .as_deref()
+                    .map(|n| n.eq_ignore_ascii_case(&proc_name))
+                    .unwrap_or(false)
+                    && now_ms <= self.confirm_kill_until_ms;
+                if already_armed {
+                    self.view.confirm_kill_proc = None;
+                    self.confirm_kill_until_ms = 0;
+                    self.send_svc(ServiceCommand::KillProcessGroup(proc_name));
+                } else {
+                    self.view.confirm_kill_proc = Some(proc_name);
+                    self.confirm_kill_until_ms = now_ms + 3_500;
+                }
+                self.dirty = true;
+                self.render_now();
+                return;
+            }
+        }
         if !self.hits.ctrl_settings_btn.is_empty()
             && self.hits.ctrl_settings_btn.contains(x_dip, y_dip)
         {
@@ -908,6 +1059,7 @@ impl AppState {
         if !self.hits.shelf_tab_files.is_empty() && self.hits.shelf_tab_files.contains(x_dip, y_dip)
         {
             play_click(self.settings.sfx_enabled);
+            self.set_active_field(ActiveField::None);
             self.view.shelf_show_clipboard = false;
             self.render_now();
             return;
@@ -963,12 +1115,39 @@ impl AppState {
                 return;
             }
         }
-        for &(idx, r) in &self.hits.clip_rows.clone() {
+        if !self.hits.clip_search_box.is_empty()
+            && self.hits.clip_search_box.contains(x_dip, y_dip)
+        {
+            play_click(self.settings.sfx_enabled);
+            self.set_active_field(ActiveField::ClipSearch);
+            self.render_now();
+            return;
+        }
+        if !self.hits.clip_ocr_btn.is_empty() && self.hits.clip_ocr_btn.contains(x_dip, y_dip) {
+            play_click(self.settings.sfx_enabled);
+            self.start_screen_ocr_overlay();
+            return;
+        }
+        if !self.hits.clip_plain_btn.is_empty() && self.hits.clip_plain_btn.contains(x_dip, y_dip) {
+            play_click(self.settings.sfx_enabled);
+            self.send_svc(ServiceCommand::StripClipboardToPlainText);
+            return;
+        }
+        for &(idx, r) in &self.hits.clip_obs_btns.clone() {
             if r.contains(x_dip, y_dip) {
                 play_click(self.settings.sfx_enabled);
                 if let Some(c) = self.view.clipboard_items.get(idx) {
-                    let _ = write_clipboard_text(&c.text);
+                    if !c.is_image && !c.text.trim().is_empty() {
+                        self.send_svc(ServiceCommand::SaveObsidianNote(c.text.clone()));
+                    }
                 }
+                return;
+            }
+        }
+        for &(idx, r) in &self.hits.clip_rows.clone() {
+            if r.contains(x_dip, y_dip) {
+                play_click(self.settings.sfx_enabled);
+                self.send_svc(ServiceCommand::RestoreClipboardEntry(idx));
                 return;
             }
         }
@@ -1167,6 +1346,11 @@ impl AppState {
         let ctrl = unsafe { (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 };
 
         if vk == VK_ESCAPE.0 {
+            if self.view.clip_search_input.focused && !self.view.clip_search_input.text.is_empty() {
+                self.view.clip_search_input.clear();
+                self.render_now();
+                return;
+            }
             self.set_active_field(ActiveField::None);
             if self.sm.current_surface == IslandSurface::CommandBar {
                 self.sm.close_command_bar(now_ms);
@@ -1255,6 +1439,23 @@ impl AppState {
                 _ => return,
             }
             self.render_now();
+        } else if self.view.clip_search_input.focused {
+            match vk {
+                x if x == VK_BACK.0 => self.view.clip_search_input.backspace(now_ms),
+                x if x == VK_DELETE.0 => self.view.clip_search_input.delete(now_ms),
+                x if x == VK_LEFT.0 => self.view.clip_search_input.move_left(now_ms),
+                x if x == VK_RIGHT.0 => self.view.clip_search_input.move_right(now_ms),
+                x if x == VK_HOME.0 => self.view.clip_search_input.move_home(now_ms),
+                x if x == VK_END.0 => self.view.clip_search_input.move_end(now_ms),
+                0x41 if ctrl => self.view.clip_search_input.select_all(now_ms),
+                0x56 if ctrl => {
+                    if let Some(s) = read_clipboard_text() {
+                        self.view.clip_search_input.insert_str(&s, now_ms);
+                    }
+                }
+                _ => return,
+            }
+            self.render_now();
         }
     }
 
@@ -1270,6 +1471,9 @@ impl AppState {
             self.render_now();
         } else if self.view.todo_input.focused {
             self.view.todo_input.insert_char(ch, now_ms);
+            self.render_now();
+        } else if self.view.clip_search_input.focused {
+            self.view.clip_search_input.insert_char(ch, now_ms);
             self.render_now();
         }
     }
@@ -1293,6 +1497,7 @@ impl AppState {
             DragFinish(hdrop);
         }
         if !paths.is_empty() {
+            self.set_active_field(ActiveField::None);
             self.send_svc(ServiceCommand::AddShelfFiles(paths));
             self.view.shelf_show_clipboard = false;
             self.open_panel_with_side_effects(4, now_ms);
@@ -1833,18 +2038,60 @@ impl AppState {
         let _ = set_desktop_icons_hidden(self.settings.clean_desktop_icons);
     }
 
+    fn start_screen_ocr_overlay(&mut self) {
+        self.pending_ocr_rect = None;
+        if self.ocr_overlay.is_some() {
+            self.ocr_overlay = None;
+            return;
+        }
+        self.launcher_win = None;
+        self.set_active_field(ActiveField::None);
+        self.sm.open_panel(0, now_unix_ms());
+        self.sync_target_shape();
+        self.render_now();
+        self.ocr_overlay = OcrOverlayHost::open();
+    }
+
     fn toggle_atelier_lens(&mut self) {
         if self.launcher_win.is_some() {
             self.launcher_win = None;
             return;
         }
+        self.open_atelier_lens_with_filter(0);
+    }
+
+    fn open_atelier_lens_with_filter(&mut self, initial_filter: usize) {
         if self.launcher_apps_cache.is_empty() {
             self.launcher_apps_cache = scan_start_menu_apps();
         }
+        let fg = unsafe {
+            windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as isize
+        };
+        let windows_live: Vec<IndexedWindow> = enumerate_visible_windows()
+            .into_iter()
+            .map(|(hwnd, title, exe_path)| {
+                let app_name = std::path::Path::new(&exe_path)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("App")
+                    .to_string();
+                IndexedWindow {
+                    hwnd,
+                    title,
+                    app_name,
+                    exe_path,
+                    is_foreground: hwnd == fg,
+                }
+            })
+            .collect();
+        let remotes = scan_remote_targets();
         let theme = self.active_theme();
         self.launcher_win = LauncherWindowHost::open(
             &self.d2d,
             self.launcher_apps_cache.clone(),
+            remotes,
+            windows_live,
+            initial_filter,
             self.settings.tiling_enabled,
             self.settings.tiling_layout,
             theme,
@@ -2158,6 +2405,37 @@ impl AppState {
             }
         }
 
+        if self.view.confirm_kill_proc.is_some() && now_unix_ms() > self.confirm_kill_until_ms {
+            self.view.confirm_kill_proc = None;
+            self.confirm_kill_until_ms = 0;
+            self.dirty = true;
+        }
+
+        // Poll opt-in Shift+Drag Glass Snap Zones (0 KB RAM when not Shift-dragging!)
+        self.tick_shift_drag_snap();
+
+        // Poll lazy Screen OCR region selector overlay & dispatch capture after 60ms DWM settle
+        if let Some(mut ov) = self.ocr_overlay.take() {
+            let (rect_opt, done) = ov.poll();
+            if !done {
+                self.ocr_overlay = Some(ov);
+            } else if let Some(rc) = rect_opt {
+                drop(ov);
+                self.pending_ocr_rect = Some((rc, now_unix_ms() + 60));
+            }
+        }
+        if let Some(((x_px, y_px, w_px, h_px), ready_at)) = self.pending_ocr_rect {
+            if now_unix_ms() >= ready_at {
+                self.pending_ocr_rect = None;
+                self.send_svc(ServiceCommand::RunScreenOcr {
+                    x_px,
+                    y_px,
+                    w_px,
+                    h_px,
+                });
+            }
+        }
+
         // Poll Atelier Lens Launcher modal
         if let Some(mut lw) = self.launcher_win.take() {
             let (act, closed) = lw.poll(&self.d2d);
@@ -2167,6 +2445,17 @@ impl AppState {
             if let Some(a) = act {
                 play_click(self.settings.sfx_enabled);
                 match a {
+                    LauncherAction::FocusWindow(h) => {
+                        focus_hwnd(HWND(h as *mut std::ffi::c_void));
+                    }
+                    LauncherAction::LaunchRemote { kind, target } => {
+                        if !launch_remote_target(kind, &target) {
+                            self.push_quick_toast(
+                                "Gagal Membuka Remote",
+                                &format!("Target tidak ditemukan: {}", target),
+                            );
+                        }
+                    }
                     LauncherAction::LaunchPath(p) => {
                         launch_app(&p);
                     }
@@ -2194,6 +2483,18 @@ impl AppState {
                     LauncherAction::PinTopWindow => self.action_pin_foreground_window(),
                     LauncherAction::ToggleKeepAwake => self.action_toggle_keep_awake(),
                     LauncherAction::PickColorHex => self.action_pick_color_hex(),
+                    LauncherAction::CleanTemp => {
+                        self.send_svc(ServiceCommand::CleanTempCache);
+                    }
+                    LauncherAction::StartScreenOcr => {
+                        self.start_screen_ocr_overlay();
+                    }
+                    LauncherAction::StripClipboardPlainText => {
+                        self.send_svc(ServiceCommand::StripClipboardToPlainText);
+                    }
+                    LauncherAction::SaveObsidianNote(txt) => {
+                        self.send_svc(ServiceCommand::SaveObsidianNote(txt));
+                    }
                 }
             }
         }
@@ -2381,14 +2682,136 @@ impl AppState {
         }
     }
 
+    fn tick_shift_drag_snap(&mut self) {
+        if self.benchmark_mode
+            || self.lock_screen.is_open()
+            || self.ocr_overlay.is_some()
+            || self.launcher_win.is_some()
+        {
+            self.snap_overlay = None;
+            self.drag_active_zone = None;
+            self.drag_active_work = None;
+            self.drag_track_hwnd = 0;
+            self.drag_start_rect = None;
+            self.drag_started_zoomed = false;
+            self.drag_confirmed_move = false;
+            return;
+        }
+
+        let lbtn = is_left_mouse_button_down();
+        let shift = unsafe {
+            (windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(
+                windows::Win32::UI::Input::KeyboardAndMouse::VK_SHIFT.0 as i32,
+            ) as u16
+                & 0x8000)
+                != 0
+        };
+
+        if lbtn {
+            let fg = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+            let fg_raw = fg.0 as isize;
+            // Zero-overhead fast path when dragging/selecting without Shift on already-tracked window
+            if !shift
+                && self.drag_track_hwnd == fg_raw
+                && self.drag_active_zone.is_none()
+                && self.snap_overlay.is_none()
+            {
+                return;
+            }
+            if !is_snappable_user_window(fg) {
+                self.snap_overlay = None;
+                self.drag_active_zone = None;
+                self.drag_active_work = None;
+                return;
+            }
+            let mut wr = windows::Win32::Foundation::RECT::default();
+            if unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowRect(fg, &mut wr) }.is_err()
+            {
+                self.snap_overlay = None;
+                self.drag_active_zone = None;
+                self.drag_active_work = None;
+                return;
+            }
+            let w_cur = wr.right - wr.left;
+            let h_cur = wr.bottom - wr.top;
+            let is_zoomed = unsafe { windows::Win32::UI::WindowsAndMessaging::IsZoomed(fg).as_bool() };
+            if self.drag_track_hwnd != fg_raw {
+                self.drag_track_hwnd = fg_raw;
+                self.drag_start_rect = Some((wr.left, wr.top, w_cur, h_cur));
+                self.drag_started_zoomed = is_zoomed;
+                self.drag_confirmed_move = false;
+                self.drag_active_zone = None;
+                self.drag_active_work = None;
+                self.snap_overlay = None;
+                return;
+            }
+            if self.drag_started_zoomed && !is_zoomed {
+                // Maximized window restored by Windows when dragging its titlebar
+                self.drag_started_zoomed = false;
+                self.drag_start_rect = Some((wr.left, wr.top, w_cur, h_cur));
+                self.drag_confirmed_move = true;
+            } else if let Some((sl, st, sw, sh)) = self.drag_start_rect {
+                let same_size = (w_cur - sw).abs() <= 2 && (h_cur - sh).abs() <= 2;
+                if !same_size {
+                    self.drag_confirmed_move = false;
+                } else if (wr.left - sl).abs() >= 6 || (wr.top - st).abs() >= 6 {
+                    self.drag_confirmed_move = true;
+                }
+            }
+            let moved = self.drag_confirmed_move;
+            if shift && moved {
+                if let Some((cx, cy)) = get_cursor_pos_px() {
+                    if let Some(work) = get_monitor_work_rect_for_point(cx, cy) {
+                        if let Some(zone) = island_core::hit_test_snap_zone(work, cx, cy) {
+                            self.drag_active_zone = Some(zone);
+                            self.drag_active_work = Some(work);
+                            if let Some(ov) = &mut self.snap_overlay {
+                                ov.update_zone(work, zone);
+                            } else {
+                                self.snap_overlay = SnapPreviewOverlay::show_zone(work, zone);
+                            }
+                            return;
+                        }
+                    }
+                }
+                self.drag_active_zone = None;
+                self.drag_active_work = None;
+                self.snap_overlay = None;
+            } else {
+                self.drag_active_zone = None;
+                self.drag_active_work = None;
+                self.snap_overlay = None;
+            }
+        } else {
+            let pending_zone = self.drag_active_zone.take();
+            let pending_work = self.drag_active_work.take();
+            let tracked = self.drag_track_hwnd;
+            self.snap_overlay = None;
+            self.drag_track_hwnd = 0;
+            self.drag_start_rect = None;
+            self.drag_started_zoomed = false;
+            self.drag_confirmed_move = false;
+            if let (Some(zone), Some(work)) = (pending_zone, pending_work) {
+                if tracked != 0 {
+                    apply_snap_zone_to_hwnd(HWND(tracked as *mut std::ffi::c_void), work, zone);
+                }
+            }
+        }
+    }
+
     fn tick_dock(&mut self) {
         let mut act = DockAction::None;
         if let Some(dock) = &mut self.dock {
+            let vpn_badge = self.view.hardware.vpn.short_badge();
+            let vd = self.view.virtual_desktops;
             act = dock.tick(
                 &self.d2d,
                 &mut self.settings,
                 self.fullscreen_hidden || self.lock_screen.is_open(),
                 self.wifi_online,
+                &vpn_badge,
+                vd.current_idx,
+                vd.count,
                 &self.view.clock_text,
                 self.view.battery_percent,
                 self.view.is_charging,
@@ -2407,6 +2830,9 @@ impl AppState {
                 self.open_panel_with_side_effects(2, now);
                 self.sync_target_shape();
                 self.render_now();
+            }
+            DockAction::SwitchDesktop(target_idx) => {
+                self.send_svc(ServiceCommand::SwitchVirtualDesktopTo(target_idx));
             }
             DockAction::None => {}
         }
@@ -2619,6 +3045,7 @@ unsafe extern "system" fn wnd_proc(
             let _ = RegisterHotKey(hwnd, HK_KEEP_AWAKE, alt_shift, b'A' as u32);
             let _ = RegisterHotKey(hwnd, HK_COLOR_PICK, alt_shift, b'C' as u32);
             let _ = RegisterHotKey(hwnd, HK_LOCK_SCREEN, mods, b'L' as u32); // Ctrl+Alt+L Animated Lock Screen
+            let _ = RegisterHotKey(hwnd, HK_SCREEN_OCR, alt_shift, b'O' as u32); // Alt+Shift+O Instant Screen OCR
             let _ = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
             // NO Ctrl+Alt+N hotkey per user requirement!
             SetTimer(hwnd, TIMER_LOGIC_ID, 40, None);
@@ -2732,6 +3159,7 @@ unsafe extern "system" fn wnd_proc(
                     let custom_wp = state.custom_wallpaper_opt().map(|s| s.to_string());
                     state.lock_screen.open(&state.data_dir, custom_wp.as_deref());
                 }
+                HK_SCREEN_OCR => state.start_screen_ocr_overlay(),
                 _ => {}
             }
             LRESULT(0)
@@ -2835,6 +3263,7 @@ unsafe extern "system" fn wnd_proc(
                         IslandSurface::NotifExpanded | IslandSurface::NotifCompact
                     ) && in_chat_viewport)
                 {
+                    state.set_active_field(ActiveField::None);
                     state.sm.cycle_panel_mode(if delta > 0 { -1 } else { 1 }, now_ms);
                     state.sync_reply_draft_for_active_notif();
                     if state.sm.current_surface == IslandSurface::TrayPanel
@@ -2962,6 +3391,7 @@ unsafe extern "system" fn wnd_proc(
             let _ = UnregisterHotKey(hwnd, HK_KEEP_AWAKE);
             let _ = UnregisterHotKey(hwnd, HK_COLOR_PICK);
             let _ = UnregisterHotKey(hwnd, HK_LOCK_SCREEN);
+            let _ = UnregisterHotKey(hwnd, HK_SCREEN_OCR);
             let _ = WTSUnRegisterSessionNotification(hwnd);
             if state.keep_awake_active {
                 set_keep_awake(false);
@@ -2969,6 +3399,9 @@ unsafe extern "system" fn wnd_proc(
             state.tiling.restore_all();
             state.lock_screen.close_now();
             state.launcher_win = None;
+            state.ocr_overlay = None;
+            state.pending_ocr_rect = None;
+            state.snap_overlay = None;
             state.desktop_anim = None;
             state.desktop_notes = None;
             state.desktop_widget = None;
@@ -3119,6 +3552,15 @@ fn main() {
         desktop_anim: None,
         lock_screen: LockScreenController::new(),
         launcher_win: None,
+        ocr_overlay: None,
+        pending_ocr_rect: None,
+        snap_overlay: None,
+        drag_track_hwnd: 0,
+        drag_start_rect: None,
+        drag_started_zoomed: false,
+        drag_confirmed_move: false,
+        drag_active_zone: None,
+        drag_active_work: None,
         settings_win: None,
         tg_login_win: None,
         tiling: TilingManager::new(),
@@ -3150,6 +3592,7 @@ fn main() {
         last_clock: clk,
         last_fft_needed: false,
         last_hw_open: false,
+        confirm_kill_until_ms: 0,
         approval_started_ms: 0,
         last_login_intro_ms: 0,
         idle_lock_triggered: false,

@@ -1234,3 +1234,222 @@ fn lofi4_scene_anchors_stay_within_normalized_bounds() {
         assert!(r.right() <= 1.001 && r.bottom() <= 1.001, "exceeds 1.0: {:?}", r);
     }
 }
+
+#[test]
+fn v4_fase1_ssh_config_parser_and_remote_window_launcher() {
+    use island_core::launcher_index::{
+        is_valid_ssh_alias, parse_ssh_config_hosts, search_launcher_v4, IndexedApp, IndexedRemote,
+        IndexedWindow, LauncherCategory, RemoteKind,
+    };
+    use island_core::{HardwareSnapshot, VpnStatusSnapshot};
+
+    let ssh_cfg = r#"
+        # Comment line
+        Host *
+            ServerAliveInterval 60
+
+        Host dev-docker
+            HostName 198.51.100.5
+            User dev
+
+        Host prod-vm staging-vm
+            HostName 203.0.113.10
+            User ubuntu
+
+        Match host *.internal
+            User ops
+
+        Host bad;inject
+            HostName 192.0.2.4
+    "#;
+    let ssh_hosts = parse_ssh_config_hosts(ssh_cfg);
+    assert_eq!(ssh_hosts.len(), 3);
+    assert_eq!(ssh_hosts[0].name, "dev-docker");
+    assert_eq!(ssh_hosts[0].kind, RemoteKind::Ssh);
+    assert!(ssh_hosts[0].subtitle.contains("dev@198.51.100.5"));
+    assert_eq!(ssh_hosts[1].name, "prod-vm");
+    assert!(ssh_hosts[1].subtitle.contains("ubuntu@203.0.113.10"));
+    assert_eq!(ssh_hosts[2].name, "staging-vm");
+    assert!(is_valid_ssh_alias("prod-vm"));
+    assert!(!is_valid_ssh_alias("-oProxyCommand=evil"));
+    assert!(!is_valid_ssh_alias("host;whoami"));
+
+    let mut remotes = ssh_hosts;
+    remotes.push(IndexedRemote {
+        name: "Prod-DB-01".into(),
+        kind: RemoteKind::Rdp,
+        target: r"C:\Users\Me\Desktop\Prod-DB-01.rdp".into(),
+        subtitle: "RDP · Desktop".into(),
+    });
+    let windows = vec![
+        IndexedWindow {
+            hwnd: 1001,
+            title: "Prod-DB-01 - Remote Desktop Connection".into(),
+            app_name: "mstsc".into(),
+            exe_path: r"C:\Windows\System32\mstsc.exe".into(),
+            is_foreground: false,
+        },
+        IndexedWindow {
+            hwnd: 1002,
+            title: "Budget_2026.xlsx - Excel".into(),
+            app_name: "EXCEL".into(),
+            exe_path: r"C:\Program Files\Excel.exe".into(),
+            is_foreground: true,
+        },
+    ];
+    let apps = vec![IndexedApp {
+        name: "Brave Browser".into(),
+        target_path: "brave.exe".into(),
+        subtitle: "Browser".into(),
+        icon_png: None,
+    }];
+
+    // `@` prefix restricts to Window Switcher
+    let w_only = search_launcher_v4("@ budget", &apps, &remotes, &windows, 0);
+    assert_eq!(w_only.len(), 1);
+    assert_eq!(w_only[0].category, LauncherCategory::Window);
+    assert_eq!(w_only[0].payload, "1002");
+
+    // `ssh ` prefix filters SSH remotes
+    let ssh_only = search_launcher_v4("ssh prod", &apps, &remotes, &windows, 0);
+    assert!(!ssh_only.is_empty());
+    assert_eq!(ssh_only[0].category, LauncherCategory::Remote);
+    assert_eq!(ssh_only[0].payload, "ssh:prod-vm");
+
+    // `rdp ` prefix filters RDP remotes
+    let rdp_only = search_launcher_v4("rdp prod", &apps, &remotes, &windows, 2);
+    assert_eq!(rdp_only.len(), 1);
+    assert_eq!(rdp_only[0].payload, r"rdp:C:\Users\Me\Desktop\Prod-DB-01.rdp");
+
+    // Clean Temp built-in searchable
+    let clean = search_launcher_v4("temp", &apps, &remotes, &windows, 4);
+    assert!(clean.iter().any(|e| e.payload == "sys:clean_temp"));
+
+    // VPN & Hardware Guard helpers
+    let vpn = VpnStatusSnapshot {
+        globalprotect_up: true,
+        tailscale_up: true,
+        other_vpn_name: None,
+    };
+    assert_eq!(vpn.short_badge(), "GP+TS");
+    assert!(vpn.any_active());
+
+    let hw = HardwareSnapshot {
+        ram_used_gb: 13.5,
+        ram_total_gb: 15.4,
+        disk_free_gb: 9.3,
+        disk_total_gb: 237.0,
+        vpn,
+        ..Default::default()
+    };
+    assert!(hw.is_ram_high());
+    assert!(hw.is_disk_low());
+    assert!(hw.has_guard_warning());
+}
+
+#[test]
+fn v4_fase2_plain_text_clipboard_filter_and_obsidian_capture() {
+    use island_core::launcher_index::{search_launcher_v4, LauncherCategory};
+    use island_core::{
+        filter_clipboard_entries, format_obsidian_quick_note_line, normalize_plain_text,
+        ClipboardEntry,
+    };
+
+    // Plain text normalizer strips BOM, zero-width chars, CRLF, and trailing spaces
+    let raw = "\u{FEFF}Baris 1\u{200B}   \r\nBaris 2\t \r\n";
+    assert_eq!(normalize_plain_text(raw), "Baris 1\nBaris 2");
+
+    // Smart Clipboard filter preserves original indices and supports `img` keyword
+    let items = vec![
+        ClipboardEntry {
+            text: "SELECT * FROM orders".into(),
+            copied_at: "10:01".into(),
+            is_pinned: true,
+            ..Default::default()
+        },
+        ClipboardEntry {
+            text: "Gambar 1920×1080 · 10:02".into(),
+            copied_at: "10:02".into(),
+            is_image: true,
+            image_w: 1920,
+            image_h: 1080,
+            ..Default::default()
+        },
+        ClipboardEntry {
+            text: "ssh prod-vm".into(),
+            copied_at: "10:03".into(),
+            ..Default::default()
+        },
+    ];
+    let img_hits = filter_clipboard_entries(&items, "img");
+    assert_eq!(img_hits.len(), 1);
+    assert_eq!(img_hits[0].0, 1);
+
+    let ssh_hits = filter_clipboard_entries(&items, "PROD");
+    assert_eq!(ssh_hits.len(), 1);
+    assert_eq!(ssh_hits[0].0, 2);
+
+    // Obsidian quick note formatter
+    let md = format_obsidian_quick_note_line("10:15", "Cek backup DB\r\nVerifikasi log").unwrap();
+    assert_eq!(md, "- **10:15** Cek backup DB\n  Verifikasi log\n");
+    assert!(format_obsidian_quick_note_line("10:15", "   \r\n  ").is_none());
+
+    // Atelier Lens `+ ` prefix -> Note + OCR/Plain built-ins
+    let note_res = search_launcher_v4("+ Review PR #42", &[], &[], &[], 0);
+    assert_eq!(note_res.len(), 1);
+    assert_eq!(note_res[0].category, LauncherCategory::Note);
+    assert_eq!(note_res[0].payload, "Review PR #42");
+
+    let ocr_res = search_launcher_v4("ocr", &[], &[], &[], 0);
+    assert!(ocr_res.iter().any(|e| e.payload == "sys:screen_ocr"));
+    let plain_res = search_launcher_v4("plain", &[], &[], &[], 0);
+    assert!(plain_res.iter().any(|e| e.payload == "sys:paste_plain"));
+}
+
+#[test]
+fn v4_fase3_virtual_desktop_parser_and_shift_drag_snap_zones() {
+    use island_core::{
+        compute_snap_zone_rect, hit_test_snap_zone, parse_virtual_desktop_registry, AgentRunState,
+        ScreenRectI, SnapZoneKind,
+    };
+
+    // Empty registry defaults safely to 1 desktop (index 0)
+    let empty = parse_virtual_desktop_registry(&[], &[]);
+    assert_eq!(empty.count, 1);
+    assert_eq!(empty.current_idx, 0);
+
+    // 3 desktops (48 bytes), current matches 2nd GUID (index 1)
+    let mut ids = vec![0u8; 48];
+    ids[0..16].fill(0x11);
+    ids[16..32].fill(0x22);
+    ids[32..48].fill(0x33);
+    let cur = vec![0x22u8; 16];
+    let vd = parse_virtual_desktop_registry(&ids, &cur);
+    assert_eq!(vd.count, 3);
+    assert_eq!(vd.current_idx, 1);
+
+    // Shift+Drag Snap Zone hit-testing on 1920x1040 work area
+    let work = ScreenRectI {
+        left: 0,
+        top: 0,
+        right: 1920,
+        bottom: 1040,
+    };
+    assert_eq!(hit_test_snap_zone(work, 120, 500), Some(SnapZoneKind::LeftHalf));
+    assert_eq!(hit_test_snap_zone(work, 1800, 500), Some(SnapZoneKind::RightHalf));
+    assert_eq!(hit_test_snap_zone(work, 960, 100), Some(SnapZoneKind::Maximize));
+    assert_eq!(hit_test_snap_zone(work, 720, 600), Some(SnapZoneKind::Left60));
+    assert_eq!(hit_test_snap_zone(work, 1150, 600), Some(SnapZoneKind::Right40));
+    assert_eq!(hit_test_snap_zone(work, -10, 500), None);
+    assert_eq!(hit_test_snap_zone(work, 1920, 500), None);
+    assert_eq!(hit_test_snap_zone(work, 960, 1040), None);
+
+    // Computed Left60 + Right40 share clean gap without overlapping
+    let l60 = compute_snap_zone_rect(work, SnapZoneKind::Left60, 8);
+    let r40 = compute_snap_zone_rect(work, SnapZoneKind::Right40, 8);
+    assert!(l60.right < r40.left);
+    assert_eq!(l60.left, 8);
+    assert_eq!(r40.right, 1912);
+    assert_eq!(AgentRunState::Running.label(), "Aktif");
+    assert_eq!(AgentRunState::WaitingApproval.label(), "Izin");
+}

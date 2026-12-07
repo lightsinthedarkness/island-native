@@ -1,8 +1,9 @@
+use crate::services::ops_guard::{poll_system_disk_gb, poll_vpn_status, sample_top_ram_processes};
 use crate::services::shelf_share::get_best_lan_ipv4;
 use crate::system::{get_local_time_hhmm, get_power_snapshot, now_unix_ms, to_wide};
 use island_core::parsers::PowerMonitorState;
 use island_core::state_machine::{DeviceAlertEvent, DeviceAlertKind};
-use island_core::HardwareSnapshot;
+use island_core::{HardwareSnapshot, VpnStatusSnapshot};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use windows::core::{PCSTR, PCWSTR};
@@ -264,6 +265,8 @@ pub struct HardwareMonitor {
     pdh_gpu: Option<PdhGpuTracker>,
     power_monitor: PowerMonitorState,
     bt_watcher: Option<BluetoothWatcher>,
+    vpn_primed: bool,
+    last_vpn: VpnStatusSnapshot,
     pub snapshot: HardwareSnapshot,
     pub wifi_online: bool,
 }
@@ -278,6 +281,8 @@ impl HardwareMonitor {
             pdh_gpu: None, // Lazy-loaded ONLY while Hardware panel is open (saves ~10 MB idle WS!)
             power_monitor: PowerMonitorState::default(),
             bt_watcher: BluetoothWatcher::try_new(),
+            vpn_primed: false,
+            last_vpn: VpnStatusSnapshot::default(),
             snapshot: HardwareSnapshot::default(),
             wifi_online: true,
         }
@@ -292,7 +297,7 @@ impl HardwareMonitor {
         }
     }
 
-    pub fn poll_hardware(&mut self) -> HardwareSnapshot {
+    pub fn poll_hardware(&mut self, include_top_procs: bool) -> HardwareSnapshot {
         // CPU via GetSystemTimes delta
         let (idle, kernel, user) = read_system_times();
         let d_idle = idle.saturating_sub(self.prev_idle);
@@ -325,6 +330,25 @@ impl HardwareMonitor {
             }
         }
 
+        // System Drive free/total GB (pure Win32 GetDiskFreeSpaceExW)
+        let (disk_free_gb, disk_total_gb) = poll_system_disk_gb();
+
+        // Active VPN adapters: reuse last_vpn once primed (poll_device_alerts refreshes every 2.4s)
+        let vpn = if self.vpn_primed {
+            self.last_vpn.clone()
+        } else {
+            let v = poll_vpn_status();
+            self.last_vpn = v.clone();
+            v
+        };
+
+        // Lazy Top-5 RAM processes ONLY while Hardware panel is open
+        let top_processes = if include_top_procs {
+            sample_top_ram_processes(5)
+        } else {
+            Vec::new()
+        };
+
         // GPU best-effort via PDH (temps show "—" cleanly without kernel driver)
         let gpu_load = self
             .pdh_gpu
@@ -343,10 +367,14 @@ impl HardwareMonitor {
             gpu_temp: None,
             ram_used_gb,
             ram_total_gb,
+            disk_free_gb,
+            disk_total_gb,
             battery_percent,
             is_charging,
             has_battery,
             wifi_online: self.wifi_online,
+            vpn,
+            top_processes,
             clock_text: get_local_time_hhmm(),
         };
         self.snapshot.clone()
@@ -355,17 +383,67 @@ impl HardwareMonitor {
     pub fn poll_device_alerts(&mut self) -> Vec<DeviceAlertEvent> {
         let mut alerts = Vec::new();
         let (battery_percent, is_charging, has_battery) = get_power_snapshot();
+        let ts = now_unix_ms();
         if let Some(ev) = self.power_monitor.evaluate_transition(
             is_charging,
             battery_percent,
             has_battery,
-            now_unix_ms(),
+            ts,
         ) {
             alerts.push(ev);
         }
         if let Some(bt) = &mut self.bt_watcher {
             alerts.extend(bt.poll_changes());
         }
+
+        // VPN connect/disconnect transition alerts (primed silently on boot)
+        let vpn_now = poll_vpn_status();
+        if self.vpn_primed {
+            if vpn_now.globalprotect_up != self.last_vpn.globalprotect_up {
+                let up = vpn_now.globalprotect_up;
+                alerts.push(DeviceAlertEvent {
+                    kind: if up {
+                        DeviceAlertKind::VpnConnected
+                    } else {
+                        DeviceAlertKind::VpnDisconnected
+                    },
+                    title: "GlobalProtect VPN".into(),
+                    subtitle: if up {
+                        "Tunnel VPN aktif".into()
+                    } else {
+                        "Koneksi VPN terputus".into()
+                    },
+                    battery_percent: None,
+                    accent_hex: if up { "#30D158".into() } else { "#FF453A".into() },
+                    duration_seconds: 3.6,
+                    timestamp_ms: ts,
+                });
+            }
+            if vpn_now.tailscale_up != self.last_vpn.tailscale_up {
+                let up = vpn_now.tailscale_up;
+                alerts.push(DeviceAlertEvent {
+                    kind: if up {
+                        DeviceAlertKind::VpnConnected
+                    } else {
+                        DeviceAlertKind::VpnDisconnected
+                    },
+                    title: "Tailscale".into(),
+                    subtitle: if up {
+                        "Mesh tunnel tersambung".into()
+                    } else {
+                        "Mesh tunnel terputus".into()
+                    },
+                    battery_percent: None,
+                    accent_hex: if up { "#38BDF8".into() } else { "#FF9F0A".into() },
+                    duration_seconds: 3.4,
+                    timestamp_ms: ts,
+                });
+            }
+        } else {
+            self.vpn_primed = true;
+        }
+        self.last_vpn = vpn_now.clone();
+        self.snapshot.vpn = vpn_now;
         alerts
     }
 }

@@ -41,6 +41,7 @@ pub enum DockAction {
     SaveSettings,
     OpenSettings,
     OpenControlCenter,
+    SwitchDesktop(usize),
 }
 
 struct DockWndEvent {
@@ -280,6 +281,9 @@ impl DockController {
         settings: &mut AppSettings,
         fullscreen_hidden: bool,
         wifi_online: bool,
+        vpn_badge: &str,
+        desktop_idx: usize,
+        desktop_count: usize,
         clock_text: &str,
         battery_percent: i32,
         is_charging: bool,
@@ -309,11 +313,17 @@ impl DockController {
 
         // Sync status fields
         if self.view.wifi_online != wifi_online
+            || self.view.vpn_badge != vpn_badge
+            || self.view.desktop_idx != desktop_idx
+            || self.view.desktop_count != desktop_count
             || self.view.clock_text != clock_text
             || self.view.battery_percent != battery_percent
             || self.view.is_charging != is_charging
         {
             self.view.wifi_online = wifi_online;
+            self.view.vpn_badge = vpn_badge.to_string();
+            self.view.desktop_idx = desktop_idx;
+            self.view.desktop_count = desktop_count;
             self.view.clock_text = clock_text.to_string();
             self.view.battery_percent = battery_percent;
             self.view.is_charging = is_charging;
@@ -605,6 +615,12 @@ impl DockController {
 
     fn on_left_click(&mut self, x: f32, y: f32, settings: &AppSettings) -> DockAction {
         self.hide_preview();
+        for &(d_idx, r) in &self.hits.desktop_pills {
+            if r.inflate(2.0, 4.0).contains(x, y) {
+                play_click(settings.sfx_enabled);
+                return DockAction::SwitchDesktop(d_idx);
+            }
+        }
         for &(idx, r) in &self.hits.icon_rects {
             if r.inflate(3.0, 8.0).contains(x, y) {
                 if let Some(app) = self.view.apps.get(idx) {

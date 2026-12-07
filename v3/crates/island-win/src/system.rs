@@ -381,6 +381,7 @@ pub fn get_power_snapshot() -> (i32, bool, bool) {
 }
 
 const CF_UNICODETEXT: u32 = 13;
+const CF_DIB: u32 = 8;
 
 pub fn read_clipboard_text() -> Option<String> {
     unsafe {
@@ -421,8 +422,291 @@ pub fn write_clipboard_text(text: &str) -> bool {
             if !ptr.is_null() {
                 std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
                 let _ = GlobalUnlock(hmem);
-                SetClipboardData(CF_UNICODETEXT, HANDLE(hmem.0 as *mut _)).is_ok()
+                if SetClipboardData(CF_UNICODETEXT, HANDLE(hmem.0 as *mut _)).is_ok() {
+                    true
+                } else {
+                    let _ = windows::Win32::Foundation::GlobalFree(hmem);
+                    false
+                }
             } else {
+                let _ = windows::Win32::Foundation::GlobalFree(hmem);
+                false
+            }
+        } else {
+            false
+        };
+        let _ = CloseClipboard();
+        ok
+    }
+}
+
+/// Normalize text (strip BOM/zero-width/CRLF/trailing spaces) and copy as pure plain text (`CF_UNICODETEXT`).
+pub fn write_clipboard_plain_text(raw: &str) -> bool {
+    let plain = island_core::normalize_plain_text(raw);
+    if plain.is_empty() {
+        return false;
+    }
+    write_clipboard_text(&plain)
+}
+
+/// Read an image (`CF_DIB`) from the Windows clipboard and encode it as PNG bytes via WIC.
+pub fn read_clipboard_image_png() -> Option<(u32, u32, Vec<u8>)> {
+    use windows::Win32::Graphics::Gdi::{
+        CreateCompatibleDC, CreateDIBitmap, DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC,
+        BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CBM_INIT, DIB_RGB_COLORS,
+    };
+    use windows::Win32::Graphics::Imaging::{
+        CLSID_WICImagingFactory, GUID_ContainerFormatPng, GUID_WICPixelFormat32bppBGRA,
+        IWICImagingFactory, WICBitmapEncoderNoCache,
+    };
+    use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CLSCTX_INPROC_SERVER, STATFLAG_NONAME, STREAM_SEEK_SET,
+    };
+    use windows::Win32::System::Memory::GlobalSize;
+
+    unsafe {
+        if IsClipboardFormatAvailable(CF_DIB).is_err() {
+            return None;
+        }
+        if OpenClipboard(None).is_err() {
+            return None;
+        }
+        let mut extracted: Option<(u32, u32, Vec<u8>)> = None;
+        if let Ok(h) = GetClipboardData(CF_DIB) {
+            let hglob = windows::Win32::Foundation::HGLOBAL(h.0 as *mut _);
+            let total_sz = GlobalSize(hglob);
+            let min_hdr_sz = std::mem::size_of::<BITMAPINFOHEADER>();
+            if total_sz >= min_hdr_sz && total_sz <= 64 * 1024 * 1024 {
+                let ptr = GlobalLock(hglob) as *const u8;
+                if !ptr.is_null() {
+                    let hdr = std::ptr::read_unaligned(ptr as *const BITMAPINFOHEADER);
+                    let w = hdr.biWidth;
+                    let h_abs = hdr.biHeight.unsigned_abs();
+                    let bi_size = hdr.biSize as usize;
+                    let bpp_ok = matches!(hdr.biBitCount, 1 | 4 | 8 | 16 | 24 | 32);
+                    let comp_ok = hdr.biCompression == BI_RGB.0 || hdr.biCompression == 3; // BI_RGB or BI_BITFIELDS
+                    if bi_size >= min_hdr_sz
+                        && bi_size <= total_sz
+                        && bpp_ok
+                        && comp_ok
+                        && w > 0
+                        && h_abs > 0
+                        && w <= 4096
+                        && h_abs <= 4096
+                    {
+                        // Only BITMAPINFOHEADER (40 bytes) places the 3 BI_BITFIELDS masks AFTER biSize;
+                        // BITMAPV4HEADER (108) and BITMAPV5HEADER (124) already include them inside biSize!
+                        let mask_bytes = if bi_size == min_hdr_sz && hdr.biCompression == 3 {
+                            12usize
+                        } else {
+                            0usize
+                        };
+                        let palette_entries = if hdr.biClrUsed > 0 {
+                            (hdr.biClrUsed as usize).min(256)
+                        } else if hdr.biBitCount <= 8 {
+                            1usize << hdr.biBitCount
+                        } else {
+                            0usize
+                        };
+                        let bits_off = bi_size
+                            .saturating_add(mask_bytes)
+                            .saturating_add(palette_entries.saturating_mul(4));
+                        let stride_bytes = (((w as u64) * (hdr.biBitCount as u64) + 31) / 32) * 4;
+                        let pixel_bytes_needed = stride_bytes.saturating_mul(h_abs as u64);
+                        if (bits_off as u64).saturating_add(pixel_bytes_needed) <= total_sz as u64 {
+                            let hdc_scr = GetDC(None);
+                            if !hdc_scr.is_invalid() {
+                                let hbm = CreateDIBitmap(
+                                    hdc_scr,
+                                    Some(ptr as *const BITMAPINFOHEADER),
+                                    CBM_INIT as u32,
+                                    Some(ptr.add(bits_off) as *const std::ffi::c_void),
+                                    Some(ptr as *const BITMAPINFO),
+                                    DIB_RGB_COLORS,
+                                );
+                                if !hbm.is_invalid() {
+                                    let hdc_mem = CreateCompatibleDC(hdc_scr);
+                                    if !hdc_mem.is_invalid() {
+                                        let mut pixels = vec![0u8; (w as usize) * (h_abs as usize) * 4];
+                                        let mut out_bi = BITMAPINFO {
+                                            bmiHeader: BITMAPINFOHEADER {
+                                                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                                                biWidth: w,
+                                                biHeight: -(h_abs as i32), // top-down
+                                                biPlanes: 1,
+                                                biBitCount: 32,
+                                                biCompression: BI_RGB.0,
+                                                ..Default::default()
+                                            },
+                                            ..Default::default()
+                                        };
+                                        let lines = GetDIBits(
+                                            hdc_mem,
+                                            hbm,
+                                            0,
+                                            h_abs,
+                                            Some(pixels.as_mut_ptr() as *mut std::ffi::c_void),
+                                            &mut out_bi,
+                                            DIB_RGB_COLORS,
+                                        );
+                                        let _ = DeleteDC(hdc_mem);
+                                        if lines > 0 {
+                                            let any_alpha = pixels.chunks_exact(4).any(|p| p[3] != 0);
+                                            if !any_alpha {
+                                                for p in pixels.chunks_exact_mut(4) {
+                                                    p[3] = 255;
+                                                }
+                                            }
+                                            extracted = Some((w as u32, h_abs, pixels));
+                                        }
+                                    }
+                                    let _ = DeleteObject(hbm);
+                                }
+                                let _ = ReleaseDC(None, hdc_scr);
+                            }
+                        }
+                    }
+                    let _ = GlobalUnlock(hglob);
+                }
+            }
+        }
+        let _ = CloseClipboard();
+
+        let (w, h, pixels) = extracted?;
+        let wic: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let stream = CreateStreamOnHGlobal(windows::Win32::Foundation::HGLOBAL::default(), true).ok()?;
+        let encoder = wic
+            .CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())
+            .ok()?;
+        encoder.Initialize(&stream, WICBitmapEncoderNoCache).ok()?;
+        let mut frame = None;
+        encoder.CreateNewFrame(&mut frame, std::ptr::null_mut()).ok()?;
+        let frame = frame?;
+        frame.Initialize(None).ok()?;
+        frame.SetSize(w, h).ok()?;
+        let mut fmt = GUID_WICPixelFormat32bppBGRA;
+        frame.SetPixelFormat(&mut fmt).ok()?;
+        frame.WritePixels(h, w * 4, &pixels).ok()?;
+        frame.Commit().ok()?;
+        encoder.Commit().ok()?;
+
+        let mut stat = Default::default();
+        stream.Stat(&mut stat, STATFLAG_NONAME).ok()?;
+        let size = stat.cbSize as usize;
+        if size == 0 || size > 12 * 1024 * 1024 {
+            return None;
+        }
+        stream.Seek(0, STREAM_SEEK_SET, None).ok()?;
+        let mut out = vec![0u8; size];
+        let mut read = 0u32;
+        if stream
+            .Read(out.as_mut_ptr() as *mut std::ffi::c_void, size as u32, Some(&mut read))
+            .is_err()
+            || read == 0
+        {
+            return None;
+        }
+        out.truncate(read as usize);
+        Some((w, h, out))
+    }
+}
+
+/// Restore a saved PNG image file onto the Windows clipboard (`CF_DIB`) for instant `Ctrl+V`.
+pub fn write_clipboard_image_from_png(png_path: &std::path::Path) -> bool {
+    use windows::Win32::Graphics::Gdi::{BITMAPINFOHEADER, BI_RGB};
+    use windows::Win32::Graphics::Imaging::{
+        CLSID_WICImagingFactory, GUID_WICPixelFormat32bppBGRA, IWICImagingFactory,
+        WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnLoad,
+    };
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+
+    if !png_path.is_file() {
+        return false;
+    }
+    let wide_path = to_wide(&png_path.to_string_lossy());
+    unsafe {
+        let Ok(wic): Result<IWICImagingFactory, _> =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
+        else {
+            return false;
+        };
+        let Ok(dec) = wic.CreateDecoderFromFilename(
+            PCWSTR(wide_path.as_ptr()),
+            None,
+            windows::Win32::Foundation::GENERIC_READ,
+            WICDecodeMetadataCacheOnLoad,
+        ) else {
+            return false;
+        };
+        let Ok(frame) = dec.GetFrame(0) else {
+            return false;
+        };
+        let mut w = 0u32;
+        let mut h = 0u32;
+        if frame.GetSize(&mut w, &mut h).is_err() || w == 0 || h == 0 || w > 4096 || h > 4096 {
+            return false;
+        }
+        let Ok(conv) = wic.CreateFormatConverter() else {
+            return false;
+        };
+        if conv
+            .Initialize(
+                &frame,
+                &GUID_WICPixelFormat32bppBGRA,
+                WICBitmapDitherTypeNone,
+                None,
+                0.0,
+                WICBitmapPaletteTypeCustom,
+            )
+            .is_err()
+        {
+            return false;
+        }
+        let stride = w * 4;
+        let pixel_bytes = (stride as usize) * (h as usize);
+        let mut top_down = vec![0u8; pixel_bytes];
+        if conv.CopyPixels(std::ptr::null(), stride, &mut top_down).is_err() {
+            return false;
+        }
+
+        // CF_DIB expects bottom-up rows when biHeight > 0
+        let hdr_sz = std::mem::size_of::<BITMAPINFOHEADER>();
+        let total_sz = hdr_sz + pixel_bytes;
+        let hdr = BITMAPINFOHEADER {
+            biSize: hdr_sz as u32,
+            biWidth: w as i32,
+            biHeight: h as i32,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            biSizeImage: pixel_bytes as u32,
+            ..Default::default()
+        };
+
+        if OpenClipboard(None).is_err() {
+            return false;
+        }
+        let _ = EmptyClipboard();
+        let ok = if let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, total_sz) {
+            let dst = GlobalLock(hmem) as *mut u8;
+            if !dst.is_null() {
+                std::ptr::write_unaligned(dst as *mut BITMAPINFOHEADER, hdr);
+                let row_len = stride as usize;
+                for y in 0..(h as usize) {
+                    let src_row = &top_down[(h as usize - 1 - y) * row_len..][..row_len];
+                    std::ptr::copy_nonoverlapping(src_row.as_ptr(), dst.add(hdr_sz + y * row_len), row_len);
+                }
+                let _ = GlobalUnlock(hmem);
+                if SetClipboardData(CF_DIB, HANDLE(hmem.0 as *mut _)).is_ok() {
+                    true
+                } else {
+                    let _ = windows::Win32::Foundation::GlobalFree(hmem);
+                    false
+                }
+            } else {
+                let _ = windows::Win32::Foundation::GlobalFree(hmem);
                 false
             }
         } else {

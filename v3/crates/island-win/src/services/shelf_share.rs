@@ -1,11 +1,12 @@
 use crate::notch_draw::LocalQrView;
 use crate::services::http::url_encode;
-use crate::system::{now_unix_ms, to_wide};
+use crate::system::{get_local_time_hhmm, now_unix_ms, to_wide};
 use island_core::fft::build_qr_matrix;
 use island_core::{ClipboardEntry, ShelfFileItem};
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream, UdpSocket};
+use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -21,22 +22,33 @@ struct ClipboardDisk {
     text: String,
     #[serde(alias = "IsPinned", alias = "is_pinned", default)]
     is_pinned: bool,
+    #[serde(alias = "IsImage", alias = "is_image", default)]
+    is_image: bool,
+    #[serde(alias = "ImagePath", alias = "image_path", default)]
+    image_path: Option<String>,
+    #[serde(alias = "ImageW", alias = "image_w", default)]
+    image_w: u32,
+    #[serde(alias = "ImageH", alias = "image_h", default)]
+    image_h: u32,
 }
 
 pub struct ShelfClipboardStore {
     pub files: Vec<ShelfFileItem>,
     pub clipboard: Vec<ClipboardEntry>,
     last_clip_text: String,
+    last_image_hash: u64,
     persist_path: PathBuf,
+    clip_images_dir: PathBuf,
 }
 
 impl ShelfClipboardStore {
     pub const MAX_FILES: usize = 12;
-    pub const MAX_CLIPBOARD: usize = 15;
+    pub const MAX_CLIPBOARD: usize = 20;
 
     pub fn load(data_dir: &Path) -> Self {
         let v3_path = data_dir.join("v3-clipboard.json");
         let v2_path = data_dir.join("v2-clipboard.json");
+        let clip_images_dir = data_dir.join("clip-images");
         let mut clipboard = Vec::new();
         let src = if v3_path.exists() {
             Some(&v3_path)
@@ -53,21 +65,63 @@ impl ShelfClipboardStore {
                         .filter(|c| c.is_pinned && !c.text.trim().is_empty())
                         .take(Self::MAX_CLIPBOARD)
                     {
+                        if it.is_image {
+                            let valid_local = it
+                                .image_path
+                                .as_deref()
+                                .and_then(|ip| {
+                                    let p = Path::new(ip);
+                                    let fname = p.file_name()?.to_str()?;
+                                    let confined = clip_images_dir.join(fname);
+                                    if !fname.starts_with("clip-") || !fname.ends_with(".png") {
+                                        return None;
+                                    }
+                                    let meta = std::fs::symlink_metadata(&confined).ok()?;
+                                    if meta.file_type().is_symlink()
+                                        || (meta.file_attributes() & 0x0400) != 0
+                                        || !meta.is_file()
+                                    {
+                                        return None;
+                                    }
+                                    Some(confined.to_string_lossy().into_owned())
+                                });
+                            let Some(safe_path) = valid_local else {
+                                continue;
+                            };
+                            clipboard.push(ClipboardEntry {
+                                text: it.text,
+                                copied_at: String::new(),
+                                is_pinned: true,
+                                is_image: true,
+                                image_path: Some(safe_path),
+                                image_w: it.image_w,
+                                image_h: it.image_h,
+                            });
+                            continue;
+                        }
                         clipboard.push(ClipboardEntry {
                             text: it.text,
                             copied_at: String::new(),
                             is_pinned: true,
+                            is_image: false,
+                            image_path: None,
+                            image_w: 0,
+                            image_h: 0,
                         });
                     }
                 }
             }
         }
-        Self {
+        let store = Self {
             files: Vec::new(),
             clipboard,
             last_clip_text: String::new(),
+            last_image_hash: 0,
             persist_path: v3_path,
-        }
+            clip_images_dir,
+        };
+        store.prune_orphan_images();
+        store
     }
 
     pub fn add_files(&mut self, paths: &[String]) -> bool {
@@ -124,6 +178,7 @@ impl ShelfClipboardStore {
             return false;
         }
         self.last_clip_text = trimmed.to_string();
+        self.last_image_hash = 0;
         let was_pinned = self
             .clipboard
             .iter()
@@ -140,8 +195,9 @@ impl ShelfClipboardStore {
             insert_idx,
             ClipboardEntry {
                 text: trimmed.to_string(),
-                copied_at: String::new(),
+                copied_at: get_local_time_hhmm(),
                 is_pinned: was_pinned,
+                ..Default::default()
             },
         );
         while self.clipboard.len() > Self::MAX_CLIPBOARD {
@@ -154,6 +210,70 @@ impl ShelfClipboardStore {
         if was_pinned {
             self.save_pinned();
         }
+        self.prune_orphan_images();
+        true
+    }
+
+    pub fn record_clipboard_image(&mut self, w: u32, h: u32, png_bytes: &[u8]) -> bool {
+        if w == 0 || h == 0 || png_bytes.is_empty() {
+            return false;
+        }
+        let hash = fnv1a_64(png_bytes);
+        if hash == self.last_image_hash {
+            return false;
+        }
+        self.last_image_hash = hash;
+        self.last_clip_text.clear();
+
+        if std::fs::symlink_metadata(&self.clip_images_dir)
+            .map(|m| m.file_type().is_symlink() || (m.file_attributes() & 0x0400) != 0)
+            .unwrap_or(false)
+        {
+            return false;
+        }
+        if std::fs::create_dir_all(&self.clip_images_dir).is_err() {
+            return false;
+        }
+        let fname = format!("clip-{}-{:016x}.png", now_unix_ms(), hash);
+        let path = self.clip_images_dir.join(fname);
+        if std::fs::write(&path, png_bytes).is_err() {
+            return false;
+        }
+        let insert_idx = self.clipboard.iter().filter(|c| c.is_pinned).count();
+        let hhmm = get_local_time_hhmm();
+        self.clipboard.insert(
+            insert_idx,
+            ClipboardEntry {
+                text: format!("Gambar {}×{} · {}", w, h, hhmm),
+                copied_at: hhmm,
+                is_pinned: false,
+                is_image: true,
+                image_path: Some(path.to_string_lossy().into_owned()),
+                image_w: w,
+                image_h: h,
+            },
+        );
+        // Keep at most 6 unpinned images on disk to keep disk footprint tiny
+        let mut unpinned_img_seen = 0usize;
+        let mut idx = 0usize;
+        while idx < self.clipboard.len() {
+            if self.clipboard[idx].is_image && !self.clipboard[idx].is_pinned {
+                unpinned_img_seen += 1;
+                if unpinned_img_seen > 6 {
+                    self.clipboard.remove(idx);
+                    continue;
+                }
+            }
+            idx += 1;
+        }
+        while self.clipboard.len() > Self::MAX_CLIPBOARD {
+            if let Some(pos) = self.clipboard.iter().rposition(|c| !c.is_pinned) {
+                self.clipboard.remove(pos);
+            } else {
+                self.clipboard.pop();
+            }
+        }
+        self.prune_orphan_images();
         true
     }
 
@@ -185,7 +305,48 @@ impl ShelfClipboardStore {
         let before = self.clipboard.len();
         self.clipboard.retain(|c| c.is_pinned);
         self.last_clip_text.clear();
+        self.last_image_hash = 0;
+        self.prune_orphan_images();
         self.clipboard.len() != before
+    }
+
+    fn prune_orphan_images(&self) {
+        if std::fs::symlink_metadata(&self.clip_images_dir)
+            .map(|m| m.file_type().is_symlink() || (m.file_attributes() & 0x0400) != 0)
+            .unwrap_or(false)
+        {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(&self.clip_images_dir) else {
+            return;
+        };
+        for ent in entries.flatten() {
+            let p = ent.path();
+            let Ok(meta) = std::fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.file_type().is_symlink()
+                || (meta.file_attributes() & 0x0400) != 0
+                || !meta.is_file()
+            {
+                continue;
+            }
+            let Some(fname) = p.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if !fname.starts_with("clip-") || !fname.ends_with(".png") {
+                continue;
+            }
+            let referenced = self
+                .clipboard
+                .iter()
+                .filter_map(|c| c.image_path.as_deref())
+                .filter_map(|ip| Path::new(ip).file_name().and_then(|s| s.to_str()))
+                .any(|rf| rf.eq_ignore_ascii_case(fname));
+            if !referenced {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
     }
 
     fn save_pinned(&self) {
@@ -199,6 +360,10 @@ impl ShelfClipboardStore {
             .map(|c| ClipboardDisk {
                 text: c.text.clone(),
                 is_pinned: true,
+                is_image: c.is_image,
+                image_path: c.image_path.clone(),
+                image_w: c.image_w,
+                image_h: c.image_h,
             })
             .collect();
         if let Ok(json) = serde_json::to_string_pretty(&pinned) {
@@ -208,6 +373,15 @@ impl ShelfClipboardStore {
             }
         }
     }
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
 }
 
 fn format_file_size(bytes: u64) -> String {
