@@ -64,6 +64,7 @@ pub enum SettingsAction {
     ToggleLiveBgAnim,
     CycleJsonTheme,
     PickWallpaperImage,
+    ResetWallpaperImage,
     OpenAtelierLens,
     TestChatNotif,
     TestBurstNotif,
@@ -501,10 +502,15 @@ pub fn draw_settings_frame(
                 &mut hits,
             );
             y += 46.0;
+            let wp_subtitle = if settings.custom_wallpaper_path.trim().is_empty() {
+                "Terapkan latar studio & tema aktif (Desktop + Lock Screen)".to_string()
+            } else {
+                "Gambar custom HD aktif (Desktop + Lock Screen · PNG lossless)".to_string()
+            };
             y = draw_toggle_row(
                 rt, ctx, cl, cr, y, accent,
                 "Wallpaper Estetik Atelier (Auto-Sync Tema)",
-                "Terapkan latar belakang aurora + grid editorial sesuai tema aktif",
+                &wp_subtitle,
                 settings.atelier_wallpaper_enabled,
                 SettingsAction::ToggleAtelierWallpaper,
                 &mut hits,
@@ -534,64 +540,143 @@ pub fn draw_settings_frame(
                 &mut hits,
             );
 
-            // JSON Theme Cycler + Custom Wallpaper Picker + Live 3D Anim Toggle row
-            let bw = (cr - cl - 16.0) / 3.0;
-            let b_theme = RectF::new(cl, y, cl + bw, y + 38.0);
-            let b_wp = RectF::new(b_theme.right + 8.0, y, b_theme.right + 8.0 + bw, y + 38.0);
-            let b_anim = RectF::new(b_wp.right + 8.0, y, cr, y + 38.0);
-            hits.items.push((b_theme, SettingsAction::CycleJsonTheme));
-            hits.items.push((b_wp, SettingsAction::PickWallpaperImage));
-            hits.items.push((b_anim, SettingsAction::ToggleLiveBgAnim));
-            fill_rounded_rect(rt, b_theme, 11.0, color_rgba(38, 38, 42, 1.0));
-            ctx.draw_text(
-                rt,
-                &format!("Tema: {}", settings.active_theme_id),
-                b_theme,
-                10.8,
-                true,
-                color_rgba(242, 242, 247, 1.0),
-                ALIGN_CENTER,
-                false,
-            );
-            fill_rounded_rect(rt, b_wp, 11.0, color_rgba(44, 48, 56, 1.0));
-            ctx.draw_text(
-                rt,
-                "Pilih Gambar Wallpaper…",
-                b_wp,
-                10.8,
-                true,
-                color_rgba(242, 242, 247, 1.0),
-                ALIGN_CENTER,
-                false,
-            );
-            fill_rounded_rect(
-                rt,
-                b_anim,
-                11.0,
-                if settings.live_bg_anim_enabled {
-                    color_hex(accent, 0.24)
-                } else {
-                    color_rgba(38, 38, 42, 1.0)
-                },
-            );
-            ctx.draw_text(
-                rt,
-                if settings.live_bg_anim_enabled {
-                    "Animasi 3D: ON"
-                } else {
-                    "Animasi 3D: OFF"
-                },
-                b_anim,
-                10.8,
-                true,
-                if settings.live_bg_anim_enabled {
-                    color_hex(accent, 1.0)
-                } else {
-                    color_rgba(174, 174, 178, 1.0)
-                },
-                ALIGN_CENTER,
-                false,
-            );
+            // JSON Theme Cycler + Custom HD Wallpaper Picker (+ Reset when custom active) + Live 3D Anim Toggle
+            let has_custom_wp = !settings.custom_wallpaper_path.trim().is_empty();
+            if has_custom_wp {
+                let gap = 6.0;
+                let avail = cr - cl - gap * 3.0;
+                let w_theme = (avail * 0.30).round();
+                let w_wp = (avail * 0.27).round();
+                let w_reset = (avail * 0.22).round();
+                let b_theme = RectF::new(cl, y, cl + w_theme, y + 38.0);
+                let b_wp = RectF::new(b_theme.right + gap, y, b_theme.right + gap + w_wp, y + 38.0);
+                let b_reset = RectF::new(b_wp.right + gap, y, b_wp.right + gap + w_reset, y + 38.0);
+                let b_anim = RectF::new(b_reset.right + gap, y, cr, y + 38.0);
+                hits.items.push((b_theme, SettingsAction::CycleJsonTheme));
+                hits.items.push((b_wp, SettingsAction::PickWallpaperImage));
+                hits.items.push((b_reset, SettingsAction::ResetWallpaperImage));
+                hits.items.push((b_anim, SettingsAction::ToggleLiveBgAnim));
+
+                fill_rounded_rect(rt, b_theme, 11.0, color_rgba(38, 38, 42, 1.0));
+                ctx.draw_text(
+                    rt,
+                    &format!("Tema: {}", settings.active_theme_id),
+                    b_theme.inflate(-6.0, 0.0),
+                    10.2,
+                    true,
+                    color_rgba(242, 242, 247, 1.0),
+                    ALIGN_CENTER,
+                    false,
+                );
+                fill_rounded_rect(rt, b_wp, 11.0, color_hex(accent, 0.24));
+                ctx.draw_text(
+                    rt,
+                    "Ganti Gambar…",
+                    b_wp.inflate(-6.0, 0.0),
+                    10.4,
+                    true,
+                    color_hex(accent, 1.0),
+                    ALIGN_CENTER,
+                    false,
+                );
+                fill_rounded_rect(rt, b_reset, 11.0, color_rgba(232, 131, 75, 0.20));
+                ctx.draw_text(
+                    rt,
+                    "Reset Bawaan",
+                    b_reset.inflate(-6.0, 0.0),
+                    10.4,
+                    true,
+                    color_rgba(245, 169, 127, 1.0),
+                    ALIGN_CENTER,
+                    false,
+                );
+                fill_rounded_rect(
+                    rt,
+                    b_anim,
+                    11.0,
+                    if settings.live_bg_anim_enabled {
+                        color_hex(accent, 0.24)
+                    } else {
+                        color_rgba(38, 38, 42, 1.0)
+                    },
+                );
+                ctx.draw_text(
+                    rt,
+                    if settings.live_bg_anim_enabled {
+                        "Anim: ON"
+                    } else {
+                        "Anim: OFF"
+                    },
+                    b_anim.inflate(-6.0, 0.0),
+                    10.4,
+                    true,
+                    if settings.live_bg_anim_enabled {
+                        color_hex(accent, 1.0)
+                    } else {
+                        color_rgba(174, 174, 178, 1.0)
+                    },
+                    ALIGN_CENTER,
+                    false,
+                );
+            } else {
+                let bw = (cr - cl - 16.0) / 3.0;
+                let b_theme = RectF::new(cl, y, cl + bw, y + 38.0);
+                let b_wp = RectF::new(b_theme.right + 8.0, y, b_theme.right + 8.0 + bw, y + 38.0);
+                let b_anim = RectF::new(b_wp.right + 8.0, y, cr, y + 38.0);
+                hits.items.push((b_theme, SettingsAction::CycleJsonTheme));
+                hits.items.push((b_wp, SettingsAction::PickWallpaperImage));
+                hits.items.push((b_anim, SettingsAction::ToggleLiveBgAnim));
+                fill_rounded_rect(rt, b_theme, 11.0, color_rgba(38, 38, 42, 1.0));
+                ctx.draw_text(
+                    rt,
+                    &format!("Tema: {}", settings.active_theme_id),
+                    b_theme.inflate(-6.0, 0.0),
+                    10.5,
+                    true,
+                    color_rgba(242, 242, 247, 1.0),
+                    ALIGN_CENTER,
+                    false,
+                );
+                fill_rounded_rect(rt, b_wp, 11.0, color_rgba(44, 48, 56, 1.0));
+                ctx.draw_text(
+                    rt,
+                    "Ganti Gambar…",
+                    b_wp.inflate(-6.0, 0.0),
+                    10.5,
+                    true,
+                    color_rgba(242, 242, 247, 1.0),
+                    ALIGN_CENTER,
+                    false,
+                );
+                fill_rounded_rect(
+                    rt,
+                    b_anim,
+                    11.0,
+                    if settings.live_bg_anim_enabled {
+                        color_hex(accent, 0.24)
+                    } else {
+                        color_rgba(38, 38, 42, 1.0)
+                    },
+                );
+                ctx.draw_text(
+                    rt,
+                    if settings.live_bg_anim_enabled {
+                        "Animasi 3D: ON"
+                    } else {
+                        "Animasi 3D: OFF"
+                    },
+                    b_anim.inflate(-6.0, 0.0),
+                    10.5,
+                    true,
+                    if settings.live_bg_anim_enabled {
+                        color_hex(accent, 1.0)
+                    } else {
+                        color_rgba(174, 174, 178, 1.0)
+                    },
+                    ALIGN_CENTER,
+                    false,
+                );
+            }
         }
 
         // 4: Notifikasi & Bot

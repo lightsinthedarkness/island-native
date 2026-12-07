@@ -205,6 +205,7 @@ pub struct AppSettings {
     pub login_intro_enabled: bool,
     pub auto_studio_lock_idle_sec: u32,
     pub pinned_note_paths: Vec<String>,
+    pub custom_wallpaper_path: String,
 }
 
 impl Default for AppSettings {
@@ -263,6 +264,7 @@ impl Default for AppSettings {
             login_intro_enabled: true,
             auto_studio_lock_idle_sec: 0,
             pinned_note_paths: Vec::new(),
+            custom_wallpaper_path: String::new(),
         }
     }
 }
@@ -311,6 +313,10 @@ impl AppSettings {
         }
         if self.auto_studio_lock_idle_sec > 0 {
             self.auto_studio_lock_idle_sec = self.auto_studio_lock_idle_sec.clamp(30, 86_400);
+        }
+        let trimmed_wp = self.custom_wallpaper_path.trim();
+        if trimmed_wp.len() != self.custom_wallpaper_path.len() {
+            self.custom_wallpaper_path = trimmed_wp.to_string();
         }
     }
 

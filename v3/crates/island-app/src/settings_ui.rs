@@ -42,6 +42,7 @@ pub enum SettingsWindowEvent {
     OpenTgLogin,
     CycleJsonTheme,
     PickWallpaperImage,
+    ResetWallpaperImage,
     OpenAtelierLens,
     AtelierWallpaperToggled(bool),
     CleanDesktopToggled(bool),
@@ -170,6 +171,10 @@ impl SettingsWindowHost {
             let _ = SetForegroundWindow(host.hwnd);
         }
         Some(host)
+    }
+
+    pub fn hwnd(&self) -> HWND {
+        self.hwnd
     }
 
     pub fn focus(&self) {
@@ -359,6 +364,9 @@ impl SettingsWindowHost {
                     }
                     SettingsAction::PickWallpaperImage => {
                         events.push(SettingsWindowEvent::PickWallpaperImage);
+                    }
+                    SettingsAction::ResetWallpaperImage => {
+                        events.push(SettingsWindowEvent::ResetWallpaperImage);
                     }
                     SettingsAction::OpenAtelierLens => {
                         events.push(SettingsWindowEvent::OpenAtelierLens);

@@ -15,7 +15,8 @@ use windows::Win32::Foundation::{BOOL, GENERIC_WRITE, HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_ContainerFormatPng, GUID_WICPixelFormat32bppBGRA,
     IWICBitmapFrameDecode, IWICImagingFactory, WICBitmapDitherTypeNone, WICBitmapEncoderNoCache,
-    WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
+    WICBitmapInterpolationModeFant, WICBitmapInterpolationModeHighQualityCubic,
+    WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand, WICRect,
 };
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::UI::Shell::ShellExecuteW;
@@ -434,7 +435,7 @@ pub fn encode_bgra_to_png(bgra: &[u8], w: u32, h: u32, out_path: &Path) -> bool 
             return false;
         }
         let mut fmt = GUID_WICPixelFormat32bppBGRA;
-        if frame.SetPixelFormat(&mut fmt).is_err() {
+        if frame.SetPixelFormat(&mut fmt).is_err() || fmt != GUID_WICPixelFormat32bppBGRA {
             return false;
         }
         if frame.WritePixels(h, stride, bgra).is_err() {
@@ -563,6 +564,121 @@ pub fn render_sleep_sanctuary_wallpaper_png(out_path: &Path, w: u32, h: u32) -> 
     }
 
     encode_bgra_to_png(&bgra, w, h, out_path)
+}
+
+/// Compute a centered aspect-preserving cover-crop rectangle `(x, y, w, h)` inside `(src_w, src_h)`
+/// so any photo (portrait, 4:3, 16:9, ultrawide) fills `(target_w, target_h)` cleanly with zero stretch.
+pub fn compute_cover_crop_rect(
+    src_w: u32,
+    src_h: u32,
+    target_w: u32,
+    target_h: u32,
+) -> (u32, u32, u32, u32) {
+    if src_w == 0 || src_h == 0 || target_w == 0 || target_h == 0 {
+        return (0, 0, src_w, src_h);
+    }
+    let src_ar = src_w as f64 / src_h as f64;
+    let dst_ar = target_w as f64 / target_h as f64;
+    if (src_ar - dst_ar).abs() <= 0.002 {
+        return (0, 0, src_w, src_h);
+    }
+    if src_ar > dst_ar {
+        let crop_w = ((src_h as f64 * dst_ar).round() as u32).clamp(1, src_w);
+        let crop_x = (src_w - crop_w) / 2;
+        (crop_x, 0, crop_w, src_h)
+    } else {
+        let crop_h = ((src_w as f64 / dst_ar).round() as u32).clamp(1, src_h);
+        let crop_y = (src_h - crop_h) / 2;
+        (0, crop_y, src_w, crop_h)
+    }
+}
+
+/// Compute proportional target output dimensions matching screen aspect ratio while capping
+/// inside 4K bounds (`3840×2160`) so portrait and super-ultrawide monitors never distort.
+pub fn compute_screen_target_size(screen_w: i32, screen_h: i32) -> (u32, u32) {
+    let sw = screen_w.max(640) as f64;
+    let sh = screen_h.max(480) as f64;
+    let down = (3840.0 / sw).min(2160.0 / sh).min(1.0);
+    let w = (sw * down).round().max(640.0) as u32;
+    let h = (sh * down).round().max(480.0) as u32;
+    (w, h)
+}
+
+/// Convert any user-picked image into a crisp, aspect-preserved lossless PNG matched to the primary
+/// screen resolution (up to 4K 3840×2160) so Desktop & Windows 11 Lock Screen never blur or stretch.
+pub fn prepare_custom_wallpaper_png(src_path: &Path, out_path: &Path) -> Option<PathBuf> {
+    if !src_path.is_file() {
+        return None;
+    }
+    let (target_w, target_h) = unsafe {
+        compute_screen_target_size(GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN))
+    };
+    let stride = target_w.checked_mul(4)?;
+    let byte_len = (stride as usize).checked_mul(target_h as usize)?;
+
+    let bgra = unsafe {
+        let wic = CoCreateInstance::<_, IWICImagingFactory>(
+            &CLSID_WICImagingFactory,
+            None,
+            CLSCTX_INPROC_SERVER,
+        )
+        .ok()?;
+        let wsrc = to_wide(&src_path.to_string_lossy());
+        let decoder = wic
+            .CreateDecoderFromFilename(
+                PCWSTR(wsrc.as_ptr()),
+                None,
+                windows::Win32::Foundation::GENERIC_READ,
+                WICDecodeMetadataCacheOnDemand,
+            )
+            .ok()?;
+        let frame = decoder.GetFrame(0).ok()?;
+        let mut src_w = 0u32;
+        let mut src_h = 0u32;
+        frame.GetSize(&mut src_w, &mut src_h).ok()?;
+        // Guard against invalid/zero headers and decompression bombs (>16K per side)
+        if src_w == 0 || src_h == 0 || src_w > 16_384 || src_h > 16_384 {
+            return None;
+        }
+        let (cx, cy, cw, ch) = compute_cover_crop_rect(src_w, src_h, target_w, target_h);
+        let clipper = wic.CreateBitmapClipper().ok()?;
+        let clip_rect = WICRect {
+            X: i32::try_from(cx).ok()?,
+            Y: i32::try_from(cy).ok()?,
+            Width: i32::try_from(cw).ok()?,
+            Height: i32::try_from(ch).ok()?,
+        };
+        clipper.Initialize(&frame, &clip_rect).ok()?;
+
+        // Fant for downsampling, HighQualityCubic for upscaling
+        let interp = if cw >= target_w && ch >= target_h {
+            WICBitmapInterpolationModeFant
+        } else {
+            WICBitmapInterpolationModeHighQualityCubic
+        };
+        let scaler = wic.CreateBitmapScaler().ok()?;
+        scaler.Initialize(&clipper, target_w, target_h, interp).ok()?;
+
+        let conv = wic.CreateFormatConverter().ok()?;
+        conv.Initialize(
+            &scaler,
+            &GUID_WICPixelFormat32bppBGRA,
+            WICBitmapDitherTypeNone,
+            None,
+            0.0,
+            WICBitmapPaletteTypeCustom,
+        )
+        .ok()?;
+        let mut buf = vec![0u8; byte_len];
+        conv.CopyPixels(std::ptr::null(), stride, &mut buf).ok()?;
+        buf
+    };
+
+    if encode_bgra_to_png(&bgra, target_w, target_h, out_path) {
+        Some(out_path.to_path_buf())
+    } else {
+        None
+    }
 }
 
 /// Upscale a source wallpaper image using high-quality Fant resampling into a screen-sized PNG.
@@ -875,7 +991,7 @@ pub fn pick_wallpaper_image_dialog(owner: HWND) -> Option<String> {
     let filter: Vec<u16> = "Gambar Wallpaper (*.png;*.jpg;*.jpeg;*.webp;*.bmp)\0*.png;*.jpg;*.jpeg;*.webp;*.bmp\0Semua File (*.*)\0*.*\0\0"
         .encode_utf16()
         .collect();
-    let title = to_wide("Pilih Gambar Wallpaper untuk Pixel Lab");
+    let title = to_wide("Pilih Gambar Wallpaper (Desktop & Lock Screen HD)");
     let mut ofn = OPENFILENAMEW {
         lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
         hwndOwner: owner,
@@ -1033,5 +1149,27 @@ pub fn open_desktop_item(path: &str) -> bool {
             SW_SHOWNORMAL,
         );
         (h.0 as isize) > 32
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{compute_cover_crop_rect, compute_screen_target_size};
+
+    #[test]
+    fn cover_crop_preserves_aspect_without_stretching() {
+        assert_eq!(compute_cover_crop_rect(1920, 1080, 1920, 1080), (0, 0, 1920, 1080));
+        // Ultrawide 21:9 -> center-crop horizontally to 16:9
+        let (x, y, w, h) = compute_cover_crop_rect(2560, 1080, 1920, 1080);
+        assert_eq!((y, w, h), (0, 1920, 1080));
+        assert_eq!(x, 320);
+        // Portrait 1080x1920 -> center-crop vertically to 16:9
+        let (x2, y2, w2, h2) = compute_cover_crop_rect(1080, 1920, 1920, 1080);
+        assert_eq!((x2, w2), (0, 1080));
+        assert!((h2 as i32 - 608).abs() <= 1);
+        assert!(y2 > 600);
+        // Proportional target sizing keeps portrait & super-ultrawide aspect ratios intact
+        assert_eq!(compute_screen_target_size(1080, 1920), (1080, 1920));
+        assert_eq!(compute_screen_target_size(5120, 1440), (3840, 1080));
     }
 }

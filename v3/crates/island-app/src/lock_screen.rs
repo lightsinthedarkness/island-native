@@ -98,20 +98,30 @@ impl LockScreenController {
         self.hwnd.is_some() && self.mode.is_boot_intro()
     }
 
-    pub fn open(&mut self, data_dir: &Path) {
-        self.open_with_mode(data_dir, LockScreenMode::StudioLock);
+    pub fn open(&mut self, data_dir: &Path, custom_wallpaper: Option<&str>) {
+        self.open_with_mode(data_dir, LockScreenMode::StudioLock, custom_wallpaper);
     }
 
-    pub fn open_login_intro(&mut self, data_dir: &Path, cold_boot: bool) {
+    pub fn open_login_intro(
+        &mut self,
+        data_dir: &Path,
+        cold_boot: bool,
+        custom_wallpaper: Option<&str>,
+    ) {
         let mode = if cold_boot {
             LockScreenMode::BootIntroCold
         } else {
             LockScreenMode::BootIntroUnlock
         };
-        self.open_with_mode(data_dir, mode);
+        self.open_with_mode(data_dir, mode, custom_wallpaper);
     }
 
-    fn open_with_mode(&mut self, data_dir: &Path, mode: LockScreenMode) {
+    fn open_with_mode(
+        &mut self,
+        data_dir: &Path,
+        mode: LockScreenMode,
+        custom_wallpaper: Option<&str>,
+    ) {
         if let Some(hwnd) = self.hwnd {
             if unsafe { IsWindow(hwnd).as_bool() } {
                 if self.mode.is_boot_intro() == mode.is_boot_intro() {
@@ -184,10 +194,15 @@ impl LockScreenController {
         let themes_dir = data_dir.join("themes");
         let sw_c = screen.width_px.clamp(1280, 1920);
         let sh_c = screen.height_px.clamp(720, 1080);
-        let mut bg_candidates = vec![
-            themes_dir.join(format!("atelier-wp-retro-vintage-lofi4-{}x{}.png", sw_c, sh_c)),
-            themes_dir.join("atelier-wp-retro-vintage-lofi4-1920x1080.png"),
-        ];
+        let mut bg_candidates = Vec::new();
+        if let Some(custom) = custom_wallpaper {
+            let cp = PathBuf::from(custom.trim());
+            if cp.is_file() {
+                bg_candidates.push(cp);
+            }
+        }
+        bg_candidates.push(themes_dir.join(format!("atelier-wp-retro-vintage-lofi4-{}x{}.png", sw_c, sh_c)));
+        bg_candidates.push(themes_dir.join("atelier-wp-retro-vintage-lofi4-1920x1080.png"));
         if let Ok(rd) = std::fs::read_dir(&themes_dir) {
             for entry in rd.flatten() {
                 let p = entry.path();

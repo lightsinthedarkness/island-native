@@ -49,8 +49,8 @@ use island_win::services::toast_notify::spawn_native_windows_toast;
 use island_win::services::tray_panel::{activate_tray_entry, show_tray_tile_context_menu};
 use island_win::services::wallpaper::{
     apply_atelier_wallpaper, execute_power_action, get_active_wallpaper_path,
-    pick_color_under_cursor_hex, pick_wallpaper_image_dialog, run_shell_command,
-    scan_start_menu_apps, set_desktop_icons_hidden, set_keep_awake,
+    pick_color_under_cursor_hex, pick_wallpaper_image_dialog, prepare_custom_wallpaper_png,
+    run_shell_command, scan_start_menu_apps, set_desktop_icons_hidden, set_keep_awake,
     set_windows_lockscreen_wallpaper, set_windows_wallpaper, stylize_ghibli_painterly_png,
     toggle_foreground_always_on_top, WallpaperAccentWatcher,
 };
@@ -69,6 +69,8 @@ use island_win::tray::{
     WM_TRAY_ICON,
 };
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::Instant;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -195,6 +197,8 @@ struct AppState {
     idle_lock_triggered: bool,
     cmd_apps_cache: Vec<CmdDockApp>,
     active_reply_conv: Option<(String, String, i64)>,
+    wp_apply_gen: Arc<AtomicU64>,
+    pending_wp_pick: Option<mpsc::Receiver<Option<Result<(String, String), ()>>>>,
 }
 
 impl AppState {
@@ -1377,7 +1381,8 @@ impl AppState {
                 && idle_sec >= self.settings.auto_studio_lock_idle_sec as f64
             {
                 self.idle_lock_triggered = true;
-                self.lock_screen.open(&self.data_dir);
+                let custom_wp = self.custom_wallpaper_opt().map(|s| s.to_string());
+                self.lock_screen.open(&self.data_dir, custom_wp.as_deref());
             }
             let wellness_due = self.bot_companion.update_tick(
                 idle_sec,
@@ -1692,19 +1697,70 @@ impl AppState {
         self.push_quick_toast("Tema JSON Aktif", &name);
     }
 
+    fn custom_wallpaper_opt(&self) -> Option<&str> {
+        if !self.settings.atelier_wallpaper_enabled {
+            return None;
+        }
+        let p = self.settings.custom_wallpaper_path.trim();
+        if !p.is_empty() && std::path::Path::new(p).is_file() {
+            Some(p)
+        } else {
+            None
+        }
+    }
+
+    fn prune_stale_custom_wallpapers(&self, keep_path: &str) {
+        let wp_dir = self.data_dir.join("themes");
+        let keep_name = std::path::Path::new(keep_path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        if let Ok(rd) = std::fs::read_dir(&wp_dir) {
+            for entry in rd.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.starts_with("custom-wallpaper-")
+                    && name.ends_with(".png")
+                    && name != keep_name
+                {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
+    }
+
     fn apply_atelier_wallpaper_state(&mut self) {
         if self.benchmark_mode {
             return;
         }
+        let my_gen = self.wp_apply_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let gen_ref = Arc::clone(&self.wp_apply_gen);
         if self.settings.atelier_wallpaper_enabled {
             if self.settings.original_wallpaper_backup.trim().is_empty() {
                 if let Some(cur) = get_active_wallpaper_path() {
-                    if !cur.to_ascii_lowercase().contains("atelier-wp-") {
+                    let cur_low = cur.to_ascii_lowercase();
+                    if !cur_low.contains("atelier-wp-") && !cur_low.contains("custom-wallpaper-") {
                         self.settings.original_wallpaper_backup = cur;
                         let _ = self.settings.save_to(&self.settings_path);
                     }
                 }
             }
+
+            // Custom user-picked HD lossless PNG takes priority for BOTH Desktop & Windows 11 Lock Screen
+            // while preserving the active theme layout (e.g. retro-vintage monitor/calendar/laptop).
+            if let Some(custom_wp) = self.custom_wallpaper_opt().map(|s| s.to_string()) {
+                std::thread::spawn(move || {
+                    if gen_ref.load(Ordering::SeqCst) != my_gen {
+                        return;
+                    }
+                    let _ = set_windows_wallpaper(&custom_wp);
+                    if gen_ref.load(Ordering::SeqCst) != my_gen {
+                        return;
+                    }
+                    let _ = set_windows_lockscreen_wallpaper(&custom_wp);
+                });
+                return;
+            }
+
             let theme = self.active_theme();
             let wp_dir = self.data_dir.join("themes");
             if theme.id.eq_ignore_ascii_case("pixel-lab")
@@ -1717,16 +1773,26 @@ impl AppState {
             std::thread::spawn(move || unsafe {
                 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
                 let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
-                let applied = apply_atelier_wallpaper(&theme_bg, &wp_dir);
-                let lock_img = if theme_bg.id.eq_ignore_ascii_case("retro-vintage") {
-                    wp_dir.join("retro-vintage-lockscreen.png")
-                } else {
-                    wp_dir.join("pixel-lab-lockscreen.png")
-                };
-                if lock_img.is_file() {
-                    let _ = set_windows_lockscreen_wallpaper(&lock_img.to_string_lossy());
-                } else if let Some(ref wp_path) = applied {
-                    let _ = set_windows_lockscreen_wallpaper(&wp_path.to_string_lossy());
+                if gen_ref.load(Ordering::SeqCst) == my_gen {
+                    let applied = apply_atelier_wallpaper(&theme_bg, &wp_dir);
+                    if gen_ref.load(Ordering::SeqCst) == my_gen {
+                        let lock_img = if theme_bg.id.eq_ignore_ascii_case("retro-vintage") {
+                            Some(wp_dir.join("retro-vintage-lockscreen.png"))
+                        } else if theme_bg.id.eq_ignore_ascii_case("pixel-lab") {
+                            Some(wp_dir.join("pixel-lab-lockscreen.png"))
+                        } else {
+                            None
+                        };
+                        if let Some(ref li) = lock_img {
+                            if li.is_file() {
+                                let _ = set_windows_lockscreen_wallpaper(&li.to_string_lossy());
+                            } else if let Some(ref wp_path) = applied {
+                                let _ = set_windows_lockscreen_wallpaper(&wp_path.to_string_lossy());
+                            }
+                        } else if let Some(ref wp_path) = applied {
+                            let _ = set_windows_lockscreen_wallpaper(&wp_path.to_string_lossy());
+                        }
+                    }
                 }
                 if hr.is_ok() {
                     CoUninitialize();
@@ -1741,7 +1807,14 @@ impl AppState {
         } else if !self.settings.original_wallpaper_backup.trim().is_empty() {
             let backup = self.settings.original_wallpaper_backup.clone();
             std::thread::spawn(move || {
+                if gen_ref.load(Ordering::SeqCst) != my_gen {
+                    return;
+                }
                 let _ = set_windows_wallpaper(&backup);
+                if gen_ref.load(Ordering::SeqCst) != my_gen {
+                    return;
+                }
+                let _ = set_windows_lockscreen_wallpaper(&backup);
             });
         }
     }
@@ -1845,6 +1918,44 @@ impl AppState {
     }
 
     fn tick_aux_windows(&mut self) {
+        // Poll async background custom wallpaper picker + WIC lossless PNG converter (zero UI freeze / zero re-entrancy)
+        if let Some(rx) = self.pending_wp_pick.take() {
+            match rx.try_recv() {
+                Ok(picked_res) => {
+                    self.modal_open = false;
+                    match picked_res {
+                        Some(Ok((saved_png, label))) => {
+                            // Live preview without deleting original_settings's custom PNG until Save!
+                            self.settings.custom_wallpaper_path = saved_png;
+                            self.settings.atelier_wallpaper_enabled = true;
+                            self.apply_atelier_wallpaper_state();
+                            self.apply_live_settings();
+                            if let Some(sw) = &mut self.settings_win {
+                                sw.repaint(&self.d2d, &self.settings, &self.td_status);
+                            }
+                            self.push_quick_toast(
+                                "Wallpaper HD Diterapkan",
+                                &format!("{} → Desktop & Lock Screen (klik Simpan)", label),
+                            );
+                        }
+                        Some(Err(())) => {
+                            self.push_quick_toast(
+                                "Gagal Memproses Gambar",
+                                "Format gambar tidak didukung atau file terlalu besar/rusak",
+                            );
+                        }
+                        None => {}
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.pending_wp_pick = Some(rx);
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.modal_open = false;
+                }
+            }
+        }
+
         if let Some(mut sw) = self.settings_win.take() {
             let (events, closed) = sw.poll(&self.d2d, &mut self.settings, &self.td_status);
             if !closed {
@@ -1857,6 +1968,8 @@ impl AppState {
                     }
                     SettingsWindowEvent::Saved => {
                         let _ = self.settings.save_to(&self.settings_path);
+                        let keep = self.settings.custom_wallpaper_path.clone();
+                        self.prune_stale_custom_wallpapers(&keep);
                         if !self.benchmark_mode {
                             if let Ok(exe) = std::env::current_exe() {
                                 let _ = set_startup_enabled(
@@ -1868,7 +1981,16 @@ impl AppState {
                         self.apply_live_settings();
                     }
                     SettingsWindowEvent::Cancelled(orig) => {
+                        let wp_changed = self.settings.custom_wallpaper_path != orig.custom_wallpaper_path
+                            || self.settings.atelier_wallpaper_enabled != orig.atelier_wallpaper_enabled
+                            || self.settings.active_theme_id != orig.active_theme_id;
                         self.settings = orig;
+                        let keep = self.settings.custom_wallpaper_path.clone();
+                        self.prune_stale_custom_wallpapers(&keep);
+                        let _ = self.settings.save_to(&self.settings_path);
+                        if wp_changed {
+                            self.apply_atelier_wallpaper_state();
+                        }
                         self.apply_live_settings();
                     }
                     SettingsWindowEvent::TestNotif(is_chat) => {
@@ -1888,34 +2010,65 @@ impl AppState {
                         self.cycle_json_theme();
                     }
                     SettingsWindowEvent::PickWallpaperImage => {
-                        self.modal_open = true;
-                        let picked = pick_wallpaper_image_dialog(self.hwnd);
-                        self.modal_open = false;
-                        if let Some(src_path) = picked {
+                        if self.pending_wp_pick.is_none() {
+                            let owner_raw = self
+                                .settings_win
+                                .as_ref()
+                                .map(|s| s.hwnd().0 as isize)
+                                .unwrap_or(self.hwnd.0 as isize);
                             let wp_dir = self.data_dir.join("themes");
-                            let _ = std::fs::create_dir_all(&wp_dir);
-                            let dst = wp_dir.join("pixel-lab-source.jpg");
-                            if std::fs::copy(&src_path, &dst).is_ok() {
-                                // Clear cached pixel-lab PNGs so upscaler regenerates from new image
-                                if let Ok(rd) = std::fs::read_dir(&wp_dir) {
-                                    for entry in rd.flatten() {
-                                        let name = entry.file_name().to_string_lossy().to_string();
-                                        if name.starts_with("atelier-wp-pixel-lab-") && name.ends_with(".png") {
-                                            let _ = std::fs::remove_file(entry.path());
-                                        }
+                            let out_name = format!("custom-wallpaper-{}.png", now_unix_ms());
+                            let (tx, rx) = mpsc::channel();
+                            self.pending_wp_pick = Some(rx);
+                            self.modal_open = true;
+                            std::thread::spawn(move || unsafe {
+                                use windows::Win32::System::Com::{
+                                    CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
+                                };
+                                let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+                                let res = if let Some(src_path) =
+                                    pick_wallpaper_image_dialog(HWND(owner_raw as *mut _))
+                                {
+                                    let _ = std::fs::create_dir_all(&wp_dir);
+                                    let out_path = wp_dir.join(&out_name);
+                                    if let Some(saved_png) = prepare_custom_wallpaper_png(
+                                        std::path::Path::new(&src_path),
+                                        &out_path,
+                                    ) {
+                                        let label = std::path::Path::new(&src_path)
+                                            .file_name()
+                                            .and_then(|s| s.to_str())
+                                            .unwrap_or("Wallpaper Custom")
+                                            .to_string();
+                                        Some(Ok((
+                                            saved_png.to_string_lossy().into_owned(),
+                                            label,
+                                        )))
+                                    } else {
+                                        Some(Err(()))
                                     }
+                                } else {
+                                    None
+                                };
+                                let _ = tx.send(res);
+                                if hr.is_ok() {
+                                    CoUninitialize();
                                 }
-                                self.settings.active_theme_id = "pixel-lab".into();
-                                self.settings.atelier_wallpaper_enabled = true;
-                                self.apply_atelier_wallpaper_state();
-                                let _ = self.settings.save_to(&self.settings_path);
-                                self.apply_live_settings();
-                                if let Some(sw) = &mut self.settings_win {
-                                    sw.repaint(&self.d2d, &self.settings, &self.td_status);
-                                }
-                                self.push_quick_toast("Wallpaper Diperbarui", "Gambar custom diterapkan ke tema Pixel Lab");
-                            }
+                            });
                         }
+                    }
+                    SettingsWindowEvent::ResetWallpaperImage => {
+                        // Live preview reset; stale PNGs are pruned cleanly on Saved (so Cancel can roll back!).
+                        self.settings.custom_wallpaper_path.clear();
+                        self.apply_atelier_wallpaper_state();
+                        self.apply_live_settings();
+                        if let Some(sw) = &mut self.settings_win {
+                            sw.repaint(&self.d2d, &self.settings, &self.td_status);
+                        }
+                        self.push_quick_toast(
+                            "Wallpaper Direset",
+                            "Kembali ke gambar bawaan tema aktif (klik Simpan)",
+                        );
                     }
                     SettingsWindowEvent::OpenAtelierLens => {
                         self.toggle_atelier_lens();
@@ -2310,10 +2463,13 @@ impl AppState {
                 self.open_settings_window();
             }
             CMD_LOCK_SCREEN => {
-                self.lock_screen.open(&self.data_dir);
+                let custom_wp = self.custom_wallpaper_opt().map(|s| s.to_string());
+                self.lock_screen.open(&self.data_dir, custom_wp.as_deref());
             }
             CMD_PREVIEW_LOGIN_INTRO => {
-                self.lock_screen.open_login_intro(&self.data_dir, true);
+                let custom_wp = self.custom_wallpaper_opt().map(|s| s.to_string());
+                self.lock_screen
+                    .open_login_intro(&self.data_dir, true, custom_wp.as_deref());
             }
             CMD_QUIT => unsafe {
                 let _ = DestroyWindow(self.hwnd);
@@ -2419,7 +2575,10 @@ unsafe extern "system" fn wnd_proc(
                 // (auto-dismisses after ~2.35s, click/Esc skips immediately, then cascades desktop widgets & toast).
                 state.last_login_intro_ms = now_unix_ms();
                 if state.settings.login_intro_enabled {
-                    state.lock_screen.open_login_intro(&state.data_dir, true);
+                    let custom_wp = state.custom_wallpaper_opt().map(|s| s.to_string());
+                    state
+                        .lock_screen
+                        .open_login_intro(&state.data_dir, true, custom_wp.as_deref());
                 } else {
                     state.on_session_unlocked(true);
                 }
@@ -2501,7 +2660,10 @@ unsafe extern "system" fn wnd_proc(
                 HK_PIN_TOP => state.action_pin_foreground_window(),
                 HK_KEEP_AWAKE => state.action_toggle_keep_awake(),
                 HK_COLOR_PICK => state.action_pick_color_hex(),
-                HK_LOCK_SCREEN => state.lock_screen.open(&state.data_dir),
+                HK_LOCK_SCREEN => {
+                    let custom_wp = state.custom_wallpaper_opt().map(|s| s.to_string());
+                    state.lock_screen.open(&state.data_dir, custom_wp.as_deref());
+                }
                 _ => {}
             }
             LRESULT(0)
@@ -2525,8 +2687,16 @@ unsafe extern "system" fn wnd_proc(
                 CLI_PIN_TOP => state.action_pin_foreground_window(),
                 CLI_AWAKE => state.action_toggle_keep_awake(),
                 CLI_COLOR_PICK => state.action_pick_color_hex(),
-                CLI_LOCK_SCREEN => state.lock_screen.open(&state.data_dir),
-                CLI_LOGIN_INTRO => state.lock_screen.open_login_intro(&state.data_dir, true),
+                CLI_LOCK_SCREEN => {
+                    let custom_wp = state.custom_wallpaper_opt().map(|s| s.to_string());
+                    state.lock_screen.open(&state.data_dir, custom_wp.as_deref());
+                }
+                CLI_LOGIN_INTRO => {
+                    let custom_wp = state.custom_wallpaper_opt().map(|s| s.to_string());
+                    state
+                        .lock_screen
+                        .open_login_intro(&state.data_dir, true, custom_wp.as_deref());
+                }
                 _ => {}
             }
             LRESULT(0)
@@ -2665,7 +2835,12 @@ unsafe extern "system" fn wnd_proc(
                     state.lock_screen.close_now();
                     state.last_login_intro_ms = now;
                     if state.settings.login_intro_enabled {
-                        state.lock_screen.open_login_intro(&state.data_dir, false);
+                        let custom_wp = state.custom_wallpaper_opt().map(|s| s.to_string());
+                        state.lock_screen.open_login_intro(
+                            &state.data_dir,
+                            false,
+                            custom_wp.as_deref(),
+                        );
                         state.render_now();
                     } else {
                         state.on_session_unlocked(false);
@@ -2908,6 +3083,8 @@ fn main() {
         idle_lock_triggered: false,
         cmd_apps_cache: Vec::new(),
         active_reply_conv: None,
+        wp_apply_gen: Arc::new(AtomicU64::new(0)),
+        pending_wp_pick: None,
     });
 
     unsafe {
