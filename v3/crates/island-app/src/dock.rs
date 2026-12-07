@@ -10,7 +10,7 @@ use island_win::dock_draw::{
 };
 use island_win::dock_preview::DockPreviewWindow;
 use island_win::services::launcher::{
-    extract_exe_icon_png, focus_or_launch_dock_app, snapshot_dock_apps, DockAppItem,
+    extract_exe_icon_png, focus_or_launch_dock_app, snapshot_running_dock_apps, DockAppItem,
 };
 use island_win::services::sfx::play_click;
 use island_win::system::{
@@ -213,33 +213,58 @@ impl DockController {
         png
     }
 
-    fn refresh_apps(&mut self, settings: &AppSettings, now_ms: i64, force: bool) {
+    fn refresh_apps(&mut self, _settings: &AppSettings, now_ms: i64, force: bool) {
         if !force && now_ms - self.last_app_refresh_ms < 1200 {
             return;
         }
         self.last_app_refresh_ms = now_ms;
-        let items = snapshot_dock_apps(&settings.dock_pins);
-        let mut sig = String::with_capacity(items.len() * 32);
-        for a in &items {
+        // Show ONLY currently running visible programs on the Dock (no unlaunched pins or background apps),
+        // preserving existing icon order so clicking between apps never shuffles the Dock!
+        let mut fresh = snapshot_running_dock_apps();
+        let mut ordered: Vec<DockAppItem> = Vec::with_capacity(fresh.len());
+        let app_key = |exe: &str, title: &str| -> String {
+            let low = exe.to_ascii_lowercase();
+            if low.ends_with("applicationframehost.exe") {
+                format!("{}::{}", low, title.to_ascii_lowercase())
+            } else {
+                low
+            }
+        };
+        for prev in &self.view.apps {
+            let pk = app_key(&prev.exe_path, &prev.title);
+            if let Some(pos) = fresh
+                .iter()
+                .position(|f| app_key(&f.exe_path, &f.title) == pk)
+            {
+                ordered.push(fresh.remove(pos));
+            }
+        }
+        ordered.extend(fresh);
+
+        let mut sig = String::with_capacity(ordered.len() * 48);
+        for a in &ordered {
             sig.push_str(&a.exe_path);
+            sig.push(':');
+            sig.push_str(&a.hwnd.to_string());
+            sig.push(':');
+            sig.push_str(&a.title);
             sig.push(if a.is_running { '1' } else { '0' });
             sig.push(if a.is_foreground { '1' } else { '0' });
-            sig.push(if a.is_pinned { '1' } else { '0' });
             sig.push('|');
         }
         if !force && sig == self.last_signature {
             return;
         }
         self.last_signature = sig;
-        let mut entries = Vec::with_capacity(items.len());
-        for a in items {
+        let mut entries = Vec::with_capacity(ordered.len());
+        for a in ordered {
             let icon_png = self.get_cached_icon(&a.exe_path);
             entries.push(DockIconEntry {
                 title: a.title,
                 exe_path: a.exe_path,
                 hwnd: a.hwnd,
                 is_running: a.is_running,
-                is_pinned: a.is_pinned,
+                is_pinned: false,
                 is_foreground: a.is_foreground,
                 icon_png,
             });
@@ -630,10 +655,9 @@ impl DockController {
     fn show_icon_context_menu(
         &mut self,
         app: &DockIconEntry,
-        settings: &mut AppSettings,
+        _settings: &mut AppSettings,
     ) -> DockAction {
         const ID_FOCUS: usize = 1;
-        const ID_PIN: usize = 2;
         const ID_CLOSE: usize = 3;
         const ID_LOC: usize = 4;
 
@@ -641,18 +665,8 @@ impl DockController {
             let Ok(hmenu) = CreatePopupMenu() else {
                 return DockAction::None;
             };
-            let lbl1 = to_wide(if app.is_running {
-                "Fokus Jendela"
-            } else {
-                "Jalankan Aplikasi"
-            });
+            let lbl1 = to_wide("Fokus Jendela");
             let _ = AppendMenuW(hmenu, MF_STRING, ID_FOCUS, PCWSTR(lbl1.as_ptr()));
-            let lbl2 = to_wide(if app.is_pinned {
-                "Lepas dari Dock"
-            } else {
-                "Sematkan ke Dock"
-            });
-            let _ = AppendMenuW(hmenu, MF_STRING, ID_PIN, PCWSTR(lbl2.as_ptr()));
             if app.is_running && app.hwnd != 0 {
                 let lbl3 = to_wide("Tutup Jendela");
                 let _ = AppendMenuW(hmenu, MF_STRING, ID_CLOSE, PCWSTR(lbl3.as_ptr()));
@@ -682,25 +696,10 @@ impl DockController {
                     exe_path: app.exe_path.clone(),
                     hwnd: app.hwnd,
                     is_running: app.is_running,
-                    is_pinned: app.is_pinned,
+                    is_pinned: false,
                     is_foreground: app.is_foreground,
                 });
                 DockAction::None
-            }
-            ID_PIN => {
-                if app.is_pinned {
-                    settings
-                        .dock_pins
-                        .retain(|p| !p.eq_ignore_ascii_case(&app.exe_path));
-                } else if !settings
-                    .dock_pins
-                    .iter()
-                    .any(|p| p.eq_ignore_ascii_case(&app.exe_path))
-                {
-                    settings.dock_pins.push(app.exe_path.clone());
-                }
-                self.refresh_apps(settings, now_unix_ms(), true);
-                DockAction::SaveSettings
             }
             ID_CLOSE => {
                 if app.hwnd != 0 {

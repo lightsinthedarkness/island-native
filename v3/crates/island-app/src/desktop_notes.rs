@@ -868,7 +868,6 @@ fn show_note_context_menu(
                 PCWSTR(to_wide("Buka Lokasi File (Explorer)").as_ptr()),
             );
             let _ = AppendMenuW(hmenu, MF_STRING, 3, PCWSTR(to_wide("Salin Path").as_ptr()));
-            let _ = AppendMenuW(hmenu, MF_STRING, 4, PCWSTR(to_wide("Pin ke Dock").as_ptr()));
             let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
         }
         let _ = AppendMenuW(

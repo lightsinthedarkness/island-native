@@ -601,12 +601,12 @@ pub fn draw_settings_frame(
             y = draw_toggle_row(
                 rt, ctx, cl, cr, y, accent,
                 "Tiling Window Manager Otomatis",
-                "Tata jendela otomatis dengan gap rapi (Alt+Shift+T)",
+                "Tata jendela otomatis dengan gap rapi (nonaktif = jendela bebas)",
                 settings.tiling_enabled,
                 SettingsAction::ToggleTiling,
                 &mut hits,
             );
-            draw_section_label(rt, ctx, cl, cr, y + 2.0, "Mode Layout Tiling (Alt+Shift+L)");
+            draw_section_label(rt, ctx, cl, cr, y + 2.0, "Preset Layout Tiling");
             y += 22.0;
             draw_segmented_row(
                 rt,

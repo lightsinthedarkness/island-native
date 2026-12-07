@@ -28,9 +28,10 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Shell::{ExtractIconExW, ShellExecuteW};
 use windows::Win32::UI::WindowsAndMessaging::{
     DestroyIcon, EnumChildWindows, EnumWindows, GetClassNameW, GetForegroundWindow, GetIconInfo,
-    GetWindowLongW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
-    IsWindowVisible, SetForegroundWindow, ShowWindow, GWL_EXSTYLE, HICON, ICONINFO, SW_MINIMIZE,
-    SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+    IsWindowVisible, SetForegroundWindow, ShowWindow, GWL_EXSTYLE, GW_OWNER, HICON, ICONINFO,
+    SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW,
 };
 
 #[derive(Debug, Clone)]
@@ -292,8 +293,21 @@ pub fn enumerate_visible_windows() -> Vec<(isize, String, String)> {
             return BOOL(1);
         }
         let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-        if (ex & WS_EX_TOOLWINDOW.0) != 0 && (ex & WS_EX_APPWINDOW.0) == 0 {
+        let is_app_win = (ex & WS_EX_APPWINDOW.0) != 0;
+        // Per Windows Taskbar rules, WS_EX_TOOLWINDOW always excludes a window
+        if (ex & WS_EX_TOOLWINDOW.0) != 0 {
             return BOOL(1);
+        }
+        if (ex & WS_EX_NOACTIVATE.0) != 0 && !is_app_win {
+            return BOOL(1);
+        }
+        // Follow Windows Taskbar eligibility: skip owned child/dialog windows unless explicitly WS_EX_APPWINDOW
+        if !is_app_win {
+            if let Ok(owner) = GetWindow(hwnd, GW_OWNER) {
+                if !owner.0.is_null() {
+                    return BOOL(1);
+                }
+            }
         }
         let mut title_buf = [0u16; 256];
         let tlen = GetWindowTextW(hwnd, &mut title_buf);
@@ -325,7 +339,8 @@ pub fn enumerate_visible_windows() -> Vec<(isize, String, String)> {
         if pid == 0 {
             return BOOL(1);
         }
-        if cls.eq_ignore_ascii_case("ApplicationFrameWindow") {
+        let is_uwp_frame = cls.eq_ignore_ascii_case("ApplicationFrameWindow");
+        if is_uwp_frame {
             let child_pid = resolve_uwp_child_pid(hwnd, pid);
             if child_pid != 0 {
                 pid = child_pid;
@@ -340,7 +355,10 @@ pub fn enumerate_visible_windows() -> Vec<(isize, String, String)> {
             .and_then(|s| s.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        if SKIP_EXES.iter().any(|&s| s == stem) {
+        // Keep minimized/suspended UWP Store apps (whose child CoreWindow detached -> ApplicationFrameHost)
+        // visible in the Dock so users can restore them when replace_taskbar is active!
+        let keep_minimized_uwp = is_uwp_frame && stem == "applicationframehost" && IsIconic(hwnd).as_bool();
+        if !keep_minimized_uwp && SKIP_EXES.iter().any(|&s| s == stem) {
             return BOOL(1);
         }
         let list = &mut *(lparam.0 as *mut Vec<(isize, String, String)>);
@@ -352,6 +370,12 @@ pub fn enumerate_visible_windows() -> Vec<(isize, String, String)> {
         let _ = EnumWindows(Some(cb), LPARAM(&mut results as *mut _ as isize));
     }
     results
+}
+
+/// Build Dock app snapshot containing ONLY currently running visible application windows
+/// (excludes unlaunched pinned apps, background helpers, owned dialogs, and hidden windows).
+pub fn snapshot_running_dock_apps() -> Vec<DockAppItem> {
+    snapshot_dock_apps(&[])
 }
 
 /// Build Dock app snapshot merging pinned executables and running windows.
@@ -394,7 +418,13 @@ pub fn snapshot_dock_apps(pinned_exes: &[String]) -> Vec<DockAppItem> {
     }
 
     for (hwnd, title, exe) in running {
-        if seen.insert(exe.to_ascii_lowercase()) {
+        let exe_low = exe.to_ascii_lowercase();
+        let dedup_key = if exe_low.ends_with("applicationframehost.exe") {
+            format!("{}::{}", exe_low, title.to_ascii_lowercase())
+        } else {
+            exe_low
+        };
+        if seen.insert(dedup_key) {
             out.push(DockAppItem {
                 title,
                 exe_path: exe,
@@ -403,6 +433,16 @@ pub fn snapshot_dock_apps(pinned_exes: &[String]) -> Vec<DockAppItem> {
                 is_pinned: false,
                 is_foreground: hwnd == fg,
             });
+        } else if hwnd == fg {
+            // Prefer the active foreground window when an app has multiple open windows (e.g. topmost + normal)
+            if let Some(existing) = out
+                .iter_mut()
+                .find(|a| a.exe_path.eq_ignore_ascii_case(&exe) && !a.is_foreground)
+            {
+                existing.hwnd = hwnd;
+                existing.title = title;
+                existing.is_foreground = true;
+            }
         }
     }
     out

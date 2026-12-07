@@ -1863,7 +1863,8 @@ impl AppState {
                 &format!("Layout {} · {} jendela tertata", lbl, self.tiling.managed_count()),
             );
         } else {
-            self.push_quick_toast("Tiling WM Nonaktif", "Kembali ke mode jendela bebas (Float)");
+            self.tiling.restore_all();
+            self.push_quick_toast("Tiling WM Nonaktif", "Jendela dikembalikan ke ukuran & posisi bebas");
         }
         self.apply_live_settings();
     }
@@ -1917,8 +1918,12 @@ impl AppState {
         if let Some(n) = &mut self.desktop_notes {
             n.mark_dirty();
         }
-        if !self.benchmark_mode && self.settings.tiling_enabled {
-            self.tiling.tick_and_apply(&self.settings, true);
+        if !self.benchmark_mode {
+            if self.settings.tiling_enabled {
+                self.tiling.tick_and_apply(&self.settings, true);
+            } else {
+                self.tiling.restore_all();
+            }
         }
         self.sync_target_shape();
         self.render_now();
@@ -2608,11 +2613,8 @@ unsafe extern "system" fn wnd_proc(
             let _ = RegisterHotKey(hwnd, HK_QUIT, mods, b'Q' as u32);
             let _ = RegisterHotKey(hwnd, HK_COMMAND_BAR, mods, 0x20); // Ctrl+Alt+Space
             let _ = RegisterHotKey(hwnd, HK_ATELIER_LENS, alt_only, 0x20); // Alt+Space
-            let _ = RegisterHotKey(hwnd, HK_TILE_TOGGLE, alt_shift, b'T' as u32);
-            let _ = RegisterHotKey(hwnd, HK_TILE_CYCLE, alt_shift, b'L' as u32);
-            let _ = RegisterHotKey(hwnd, HK_TILE_FLOAT, alt_shift, b'F' as u32);
-            let _ = RegisterHotKey(hwnd, HK_TILE_SWAP_PREV, alt_shift, VK_LEFT.0 as u32);
-            let _ = RegisterHotKey(hwnd, HK_TILE_SWAP_NEXT, alt_shift, VK_RIGHT.0 as u32);
+            // Do NOT register global Alt+Shift+T/L/F/Arrow tiling hotkeys by default so typing/switching
+            // shortcuts can never accidentally tile all open windows onto 1 screen!
             let _ = RegisterHotKey(hwnd, HK_PIN_TOP, alt_shift, b'P' as u32);
             let _ = RegisterHotKey(hwnd, HK_KEEP_AWAKE, alt_shift, b'A' as u32);
             let _ = RegisterHotKey(hwnd, HK_COLOR_PICK, alt_shift, b'C' as u32);
@@ -2964,6 +2966,7 @@ unsafe extern "system" fn wnd_proc(
             if state.keep_awake_active {
                 set_keep_awake(false);
             }
+            state.tiling.restore_all();
             state.lock_screen.close_now();
             state.launcher_win = None;
             state.desktop_anim = None;

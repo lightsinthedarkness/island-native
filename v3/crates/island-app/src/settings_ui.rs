@@ -324,8 +324,8 @@ impl SettingsWindowHost {
                         events.push(SettingsWindowEvent::LiveChanged);
                     }
                     SettingsAction::SetTilingLayout(layout) => {
+                        // Only update the layout preset; NEVER silently force-enable auto-tiling!
                         settings.tiling_layout = layout;
-                        settings.tiling_enabled = true;
                         events.push(SettingsWindowEvent::LiveChanged);
                     }
                     SettingsAction::ToggleDesktopWidgets => {

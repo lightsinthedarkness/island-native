@@ -3,23 +3,27 @@ use crate::system::get_primary_screen_info;
 use island_core::geometry::RectF;
 use island_core::settings::AppSettings;
 use island_core::tiling::{compute_tile_rects, should_auto_float};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::path::Path;
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowLongW, GetWindowRect, IsIconic, IsWindow, IsZoomed,
-    SetForegroundWindow, SetWindowPos, ShowWindow, GWL_STYLE, SWP_NOACTIVATE, SWP_NOZORDER,
-    SW_RESTORE, WS_THICKFRAME,
+    GetForegroundWindow, GetWindowLongW, GetWindowPlacement, GetWindowRect, IsIconic, IsWindow,
+    IsZoomed, SetForegroundWindow, SetWindowPlacement, SetWindowPos, ShowWindow, GWL_STYLE,
+    SWP_NOACTIVATE, SWP_NOZORDER, SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED,
+    SW_SHOWNOACTIVATE, WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED, WS_THICKFRAME,
 };
 
-/// Native Win32 Tiling Window Manager (BSP / Tall / Grid / Monocle) with DWM border compensation.
+/// Native Win32 Tiling Window Manager (BSP / Tall / Grid / Monocle) with DWM border compensation
+/// and exact `WINDOWPLACEMENT` restoration (including minimized & maximized windows) when disabled.
 pub struct TilingManager {
     /// Ordered list of currently managed tiled HWNDs (preserves user swap order!).
     order: Vec<isize>,
-    /// HWNDs explicitly toggled to floating by the user (`Alt+Shift+F`).
+    /// HWNDs explicitly toggled to floating by the user.
     user_floated: HashSet<isize>,
+    /// Original pre-tiling `WINDOWPLACEMENT` per HWND so disabling tiling restores exact bounds cleanly.
+    saved_placements: HashMap<isize, WINDOWPLACEMENT>,
     last_signature: String,
 }
 
@@ -34,8 +38,51 @@ impl TilingManager {
         Self {
             order: Vec::new(),
             user_floated: HashSet::new(),
+            saved_placements: HashMap::new(),
             last_signature: String::new(),
         }
+    }
+
+    /// Restore all windows previously resized by tiling back to their original pre-tiling placements
+    /// without stealing focus or losing minimized windows' saved normal rects.
+    pub fn restore_all(&mut self) {
+        for (raw_hwnd, orig_wp) in self.saved_placements.drain() {
+            let hwnd = HWND(raw_hwnd as *mut c_void);
+            unsafe {
+                if !IsWindow(hwnd).as_bool() {
+                    continue;
+                }
+                let was_maximized = orig_wp.showCmd == SW_SHOWMAXIMIZED.0 as u32;
+                if IsIconic(hwnd).as_bool() {
+                    // Keep minimized windows minimized, while restoring their normal/maximized un-minimize rect!
+                    let mut cur_wp = WINDOWPLACEMENT {
+                        length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                        ..Default::default()
+                    };
+                    if GetWindowPlacement(hwnd, &mut cur_wp).is_ok() {
+                        cur_wp.rcNormalPosition = orig_wp.rcNormalPosition;
+                        cur_wp.showCmd = SW_SHOWMINIMIZED.0 as u32;
+                        if was_maximized {
+                            cur_wp.flags |= WPF_RESTORETOMAXIMIZED;
+                        } else {
+                            cur_wp.flags &= !WPF_RESTORETOMAXIMIZED;
+                        }
+                        let _ = SetWindowPlacement(hwnd, &cur_wp);
+                    }
+                } else {
+                    let mut wp = orig_wp;
+                    wp.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+                    wp.showCmd = if was_maximized {
+                        SW_SHOWMAXIMIZED.0 as u32
+                    } else {
+                        SW_SHOWNOACTIVATE.0 as u32
+                    };
+                    let _ = SetWindowPlacement(hwnd, &wp);
+                }
+            }
+        }
+        self.order.clear();
+        self.last_signature.clear();
     }
 
     pub fn managed_count(&self) -> usize {
@@ -102,6 +149,9 @@ impl TilingManager {
     /// Reconcile open windows and apply tiling layout if enabled and window list/layout changed (or forced).
     pub fn tick_and_apply(&mut self, settings: &AppSettings, force: bool) -> bool {
         if !settings.tiling_enabled {
+            if !self.saved_placements.is_empty() {
+                self.restore_all();
+            }
             return false;
         }
         let eligible = self.collect_eligible_windows(settings);
@@ -166,8 +216,21 @@ impl TilingManager {
         );
 
         for (&raw_hwnd, target) in self.order.iter().zip(rects.iter()) {
-            apply_window_rect_dwm_compensated(HWND(raw_hwnd as *mut c_void), *target);
+            let hwnd = HWND(raw_hwnd as *mut c_void);
+            if !self.saved_placements.contains_key(&raw_hwnd) {
+                let mut wp = WINDOWPLACEMENT {
+                    length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                    ..Default::default()
+                };
+                if unsafe { GetWindowPlacement(hwnd, &mut wp).is_ok() } {
+                    self.saved_placements.insert(raw_hwnd, wp);
+                }
+            }
+            apply_window_rect_dwm_compensated(hwnd, *target);
         }
+        // Drop saved_placements for windows that have been closed
+        self.saved_placements
+            .retain(|&h, _| unsafe { IsWindow(HWND(h as *mut c_void)).as_bool() });
         true
     }
 
