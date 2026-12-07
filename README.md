@@ -6,6 +6,68 @@ No Electron, no WebView2, no .NET runtime, and no background telemetry.
 
 ---
 
+## Screenshots
+
+### Diegetic Desktop Workspace & Animated Studio Lock Screen
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/desktop-workspace.jpg" alt="Diegetic Desktop Workspace" /><br />
+      <sub><b>Desktop Workspace</b> — Wall Calendar, split-pane <code>PROGRAM | DOKUMEN</code>, Laptop Canvas &amp; live ambient animations</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/studio-lockscreen.jpg" alt="Studio Lock Screen" /><br />
+      <sub><b>Studio Lock Screen</b> — 30 FPS Direct2D overlay (0 KB RAM when closed) with live telemetry &amp; calendar</sub>
+    </td>
+  </tr>
+</table>
+
+### Running-Only macOS-Style Glass Dock
+<p align="center">
+  <img src="docs/screenshots/dock.png" alt="macOS Glass Dock with Gaussian Magnification" width="760" /><br />
+  <sub><b>Glass Dock</b> — Gaussian hover magnification (<code>1.0× → 1.45×</code>), live DWM thumbnails, and running-apps-only tray</sub>
+</p>
+
+### Dynamic Island Notch & Built-In Panels
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/notch-telegram.png" alt="Dynamic Island Telegram Chat & Quick Reply" /><br />
+      <sub><b>Telegram Chat &amp; Quick Reply</b> — Scrollable multi-message thread &amp; reply directly without opening Telegram</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/notch-control-center.png" alt="Notch System Control Center" /><br />
+      <sub><b>System Control Center</b> — Live CPU/GPU/RAM telemetry, volume/brightness sliders &amp; quick toggles</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/notch-calendar-todo.png" alt="Notch Calendar, Weather & To-Do" /><br />
+      <sub><b>Calendar, Weather &amp; To-Do</b> — Interactive monthly calendar, Open-Meteo weather &amp; inline task input</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/notch-shelf-qr.png" alt="Notch Local AirDrop QR File Share" /><br />
+      <sub><b>Shelf &amp; Local AirDrop QR</b> — Drop files &amp; share instantly to phones over LAN via pure-Rust HTTP + QR</sub>
+    </td>
+  </tr>
+</table>
+
+### Atelier Lens Launcher & Native Mica Settings
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/atelier-lens.png" alt="Atelier Lens Fuzzy Launcher" /><br />
+      <sub><b>Atelier Lens (<code>Alt+Space</code>)</b> — Split-pane fuzzy app/math/shell launcher with live context inspector</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/settings.png" alt="Native Mica Dark Settings Window" /><br />
+      <sub><b>Native Settings</b> — Mica dark UI with live preview, HD custom background picker &amp; 1-click TDLib setup</sub>
+    </td>
+  </tr>
+</table>
+
+---
+
 ## 1. Purpose & Core Features
 
 Most desktop shells and Dynamic Island clones on Windows rely on Electron, WebView2, or managed runtimes that consume 200–400 MB of RAM at idle. **IslandNative v3** was built from scratch in native Rust to deliver fluid 60 FPS animations, system-wide quick actions, and a cohesive desktop environment in a **~4.1 MB** standalone footprint.
