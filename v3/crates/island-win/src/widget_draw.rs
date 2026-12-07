@@ -4,7 +4,9 @@ use crate::d2d::{
     ALIGN_CENTER, ALIGN_LEFT, ALIGN_RIGHT,
 };
 use crate::vector_icons::{draw_vector_icon, VectorIcon};
-use island_core::desktop_notes::{filter_desktop_notes, DesktopNoteCategory, DesktopNoteItem};
+use island_core::desktop_notes::{
+    filter_and_sort_desktop_notes, DesktopNoteCategory, DesktopNoteItem,
+};
 use island_core::geometry::RectF;
 use island_core::theme::CustomTheme;
 use island_core::tiling::TileLayout;
@@ -328,14 +330,9 @@ pub fn draw_desktop_widget_frame(
     let accent = &v.accent_hex;
     let text_col = color_hex(&v.theme.text_hex, 0.96);
     let sub_col = color_hex(&v.theme.secondary_hex, 0.92);
-    let hero_col = if is_vintage {
-        color_rgba(255, 246, 228, 0.98)
-    } else {
-        text_col
-    };
 
     // -------------------------------------------------------------------------
-    // 1. Frameless Editorial Hero Clock & Weather (aligned to small upper chalkboard in Retro Vintage)
+    // 1. Frameless Editorial Hero Clock & Weather
     // -------------------------------------------------------------------------
     hits.drag_handle = RectF::new(10.0, 4.0, canvas_w - 10.0, 108.0);
     let weather_frag = if v.weather.available {
@@ -345,118 +342,52 @@ pub fn draw_desktop_widget_frame(
     };
     let meta_line = format!("{}{}", v.date_text, weather_frag);
 
-    if is_vintage {
-        // Centered cleanly inside the small upper wooden chalkboard frame (`x: 16.5..28.4%, y: 17.5..26.2%`)
-        let clock_r = RectF::new(104.0, 2.0, 286.0, 48.0);
-        ctx.draw_text(
-            rt,
-            &v.clock_text,
-            RectF::new(clock_r.left, clock_r.top + 1.5, clock_r.right, clock_r.bottom + 1.5),
-            38.0,
-            true,
-            color_rgba(16, 12, 8, 0.55),
-            ALIGN_CENTER,
-            true,
-        );
-        ctx.draw_text(rt, &v.clock_text, clock_r, 38.0, true, hero_col, ALIGN_CENTER, true);
+    let clock_r = RectF::new(14.0, 6.0, canvas_w - 14.0, 74.0);
+    ctx.draw_text(
+        rt,
+        &v.clock_text,
+        RectF::new(clock_r.left, clock_r.top + 2.5, clock_r.right, clock_r.bottom + 2.5),
+        56.0,
+        true,
+        color_rgba(32, 20, 12, 0.65),
+        ALIGN_LEFT,
+        true,
+    );
+    ctx.draw_text(rt, &v.clock_text, clock_r, 56.0, true, text_col, ALIGN_LEFT, true);
 
-        let short_meta = if v.weather.available {
-            format!("{} · {:.0}°C", v.date_text, v.weather.temp_c)
-        } else {
-            v.date_text.clone()
-        };
-        let meta_r = RectF::new(102.0, 46.0, 288.0, 68.0);
-        ctx.draw_text(
-            rt,
-            &short_meta,
-            RectF::new(meta_r.left, meta_r.top + 1.0, meta_r.right, meta_r.bottom + 1.0),
-            10.5,
-            true,
-            color_rgba(14, 10, 8, 0.50),
-            ALIGN_CENTER,
-            false,
-        );
-        ctx.draw_text(rt, &short_meta, meta_r, 10.5, true, color_rgba(244, 232, 208, 0.90), ALIGN_CENTER, false);
-    } else {
-        let clock_r = RectF::new(14.0, 6.0, canvas_w - 14.0, 74.0);
-        ctx.draw_text(
-            rt,
-            &v.clock_text,
-            RectF::new(clock_r.left, clock_r.top + 2.5, clock_r.right, clock_r.bottom + 2.5),
-            56.0,
-            true,
-            color_rgba(32, 20, 12, 0.65),
-            ALIGN_LEFT,
-            true,
-        );
-        ctx.draw_text(rt, &v.clock_text, clock_r, 56.0, true, hero_col, ALIGN_LEFT, true);
-
-        let meta_r = RectF::new(18.0, 72.0, canvas_w - 16.0, 96.0);
-        ctx.draw_text(
-            rt,
-            &meta_line,
-            RectF::new(meta_r.left, meta_r.top + 1.5, meta_r.right, meta_r.bottom + 1.5),
-            13.0,
-            true,
-            color_rgba(0, 0, 0, 0.55),
-            ALIGN_LEFT,
-            false,
-        );
-        ctx.draw_text(rt, &meta_line, meta_r, 13.0, true, color_rgba(255, 255, 255, 0.90), ALIGN_LEFT, false);
-    }
+    let meta_r = RectF::new(18.0, 72.0, canvas_w - 16.0, 96.0);
+    ctx.draw_text(
+        rt,
+        &meta_line,
+        RectF::new(meta_r.left, meta_r.top + 1.5, meta_r.right, meta_r.bottom + 1.5),
+        13.0,
+        true,
+        color_rgba(0, 0, 0, 0.55),
+        ALIGN_LEFT,
+        false,
+    );
+    ctx.draw_text(rt, &meta_line, meta_r, 13.0, true, color_rgba(255, 255, 255, 0.90), ALIGN_LEFT, false);
 
     // -------------------------------------------------------------------------
-    // 2. Frosted Smoked-Obsidian / Chalkboard Slate Telemetry & Tiling Ribbon
+    // 2. Frosted Smoked-Obsidian Telemetry & Tiling Ribbon
     // -------------------------------------------------------------------------
     let is_pixel = v.theme.id.eq_ignore_ascii_case("pixel-lab");
     let card_h = if v.media.is_active { 186.0 } else { 134.0 };
-    let card = if is_vintage {
-        RectF::new(8.0, 108.0, canvas_w - 8.0, 108.0 + card_h)
-    } else {
-        RectF::new(12.0, 108.0, canvas_w - 12.0, 108.0 + card_h)
-    };
-    let rad = if is_vintage {
-        6.0
-    } else if is_pixel {
+    let card = RectF::new(12.0, 108.0, canvas_w - 12.0, 108.0 + card_h);
+    let rad = if is_pixel {
         14.0
     } else {
         v.theme.corner_radius.clamp(16.0, 26.0)
     };
-    let op = if is_vintage {
-        0.38
-    } else if is_pixel {
+    let op = if is_pixel {
         v.theme.widget_opacity.clamp(0.36, 0.56)
     } else {
         v.theme.widget_opacity.clamp(0.55, 0.96)
     };
 
-    if !is_vintage {
-        draw_soft_shadow(rt, card, rad, if is_pixel { 0.20 } else { 0.50 * op });
-    }
-    fill_rounded_rect(
-        rt,
-        card,
-        rad,
-        if is_vintage {
-            color_rgba(24, 21, 18, op)
-        } else {
-            color_hex(&v.theme.surface_hex, op)
-        },
-    );
-    if is_vintage {
-        // Ultra-subtle chalk hairline blending seamlessly inside the wooden-framed chalkboard
-        stroke_rounded_rect(rt, card.inflate(-0.5, -0.5), rad, 0.85, color_rgba(242, 224, 190, 0.18));
-        draw_line(
-            rt,
-            card.left + 14.0,
-            card.top + 1.0,
-            card.right - 14.0,
-            card.top + 1.0,
-            0.85,
-            color_rgba(255, 236, 200, 0.14),
-            None,
-        );
-    } else if is_pixel {
+    draw_soft_shadow(rt, card, rad, if is_pixel { 0.20 } else { 0.50 * op });
+    fill_rounded_rect(rt, card, rad, color_hex(&v.theme.surface_hex, op));
+    if is_pixel {
         // Seamless smoked-glass HUD rim that blends directly into the 3D midnight room
         stroke_rounded_rect(
             rt,
@@ -514,8 +445,6 @@ pub fn draw_desktop_widget_frame(
         11.0,
         if v.tiling_enabled {
             color_hex(accent, 0.22)
-        } else if is_vintage {
-            color_rgba(242, 224, 190, 0.09)
         } else {
             color_rgba(255, 255, 255, 0.08)
         },
@@ -535,7 +464,7 @@ pub fn draw_desktop_widget_frame(
         true,
     );
 
-    // Circular Arc Ring Gauges (CPU + RAM) — strictly unified 60/30/10 warm studio tokens in Retro Vintage
+    // Circular Arc Ring Gauges (CPU + RAM)
     let gauge_cy = card.top + 78.0;
     let cpu_frac = (v.hardware.cpu_load / 100.0).clamp(0.0, 1.0);
     let ram_frac = if v.hardware.ram_total_gb > 0.1 {
@@ -543,16 +472,8 @@ pub fn draw_desktop_widget_frame(
     } else {
         0.0
     };
-    let ram_accent = if is_vintage {
-        if ram_frac >= 0.85 { "#E06C56" } else { "#D28B5E" }
-    } else {
-        "#BF5AF2"
-    };
-    let track_col = if is_vintage {
-        color_rgba(242, 224, 190, 0.11)
-    } else {
-        color_rgba(255, 255, 255, 0.12)
-    };
+    let ram_accent = "#BF5AF2";
+    let track_col = color_rgba(255, 255, 255, 0.12);
 
     draw_arc_ring_gauge(
         rt,
@@ -623,11 +544,7 @@ pub fn draw_desktop_widget_frame(
         10.0,
         true,
         if v.hardware.wifi_online {
-            if is_vintage {
-                color_rgba(143, 214, 164, 0.94)
-            } else {
-                color_rgba(48, 209, 88, 0.92)
-            }
+            color_rgba(48, 209, 88, 0.92)
         } else {
             color_rgba(230, 169, 92, 0.92)
         },
@@ -645,15 +562,11 @@ pub fn draw_desktop_widget_frame(
             card.right - 16.0,
             sep_y,
             0.85,
-            if is_vintage {
-                color_rgba(242, 224, 190, 0.12)
-            } else {
-                color_rgba(255, 255, 255, 0.08)
-            },
+            color_rgba(255, 255, 255, 0.08),
             None,
         );
         let art_r = RectF::new(card.left + 16.0, sep_y + 10.0, card.left + 52.0, sep_y + 46.0);
-        let art_rad = if is_vintage { 5.0 } else { 8.0 };
+        let art_rad = 8.0;
         let mut drew_art = false;
         if let Some(bytes) = &v.media.thumbnail_bytes {
             if let Some(bmp) = ctx.decode_bitmap(rt, bytes) {
@@ -780,6 +693,7 @@ pub const NOTES_PAGE_SIZE: usize = 5;
 #[derive(Debug, Clone, Default)]
 pub struct DesktopNotesHitMap {
     pub drag_header: RectF,
+    pub search_btn: RectF,
     pub refresh_btn: RectF,
     pub collapse_btn: RectF,
     pub cat_pills: Vec<(RectF, DesktopNoteCategory)>,
@@ -793,6 +707,9 @@ pub struct DesktopNotesHitMap {
 pub struct DesktopNotesView {
     pub title: String,
     pub items: Vec<DesktopNoteItem>,
+    pub pinned_paths: Vec<String>,
+    pub filter_query: String,
+    pub search_active: bool,
     pub category: DesktopNoteCategory,
     pub page: usize,
     pub page_size: usize,
@@ -810,6 +727,9 @@ impl Default for DesktopNotesView {
         Self {
             title: "PROGRAM".into(),
             items: Vec::new(),
+            pinned_paths: Vec::new(),
+            filter_query: String::new(),
+            search_active: false,
             category: DesktopNoteCategory::Apps,
             page: 0,
             page_size: NOTES_PAGE_SIZE,
@@ -1052,7 +972,12 @@ pub fn draw_desktop_notes_frame(
     };
     draw_vector_icon(rt, ctx, hdr_icon, hdr_ico_r, color_hex(accent, 0.98), 1.15);
 
-    let filtered = filter_desktop_notes(&v.items, v.category);
+    let filtered = filter_and_sort_desktop_notes(
+        &v.items,
+        v.category,
+        &v.filter_query,
+        &v.pinned_paths,
+    );
     let hdr_top = card.top + if is_crt_card { 7.0 } else { 9.0 };
     let hdr_bot = hdr_top + 22.0;
     let (title_r, title_sz, badge_r, ref_r, col_r) = if compact_hdr {
@@ -1072,19 +997,40 @@ pub fn draw_desktop_notes_frame(
             RectF::new(card.right - 30.0, hdr_top, card.right - 8.0, hdr_bot),
         )
     };
-    hits.drag_header = RectF::new(card.left, card.top, ref_r.left - 2.0, hdr_b);
-    ctx.draw_text(rt, &v.title, title_r, title_sz, true, text_col, ALIGN_LEFT, false);
+    hits.search_btn = badge_r;
+    hits.drag_header = RectF::new(card.left, card.top, badge_r.left - 2.0, hdr_b);
+    let header_label = if v.search_active {
+        if v.filter_query.is_empty() {
+            "Cari…".to_string()
+        } else {
+            format!("{}|", v.filter_query)
+        }
+    } else if !v.filter_query.is_empty() {
+        format!("🔍 {}", v.filter_query)
+    } else {
+        v.title.clone()
+    };
+    if v.search_active {
+        fill_rounded_rect(rt, title_r.inflate(2.0, -1.0), 4.0, color_hex(accent, 0.14));
+        stroke_rounded_rect(rt, title_r.inflate(1.5, -1.5), 4.0, 0.9, color_hex(accent, 0.65));
+    }
+    ctx.draw_text(rt, &header_label, title_r, title_sz, true, text_col, ALIGN_LEFT, false);
 
-    // Count pill (retro LED badge)
+    // Count / Quick-Filter toggle pill (click to filter items by name!)
     fill_rounded_rect(
         rt,
         badge_r,
         if is_diegetic { 3.5 } else { 8.5 },
-        color_hex(accent, if is_crt_card { 0.16 } else { 0.18 }),
+        color_hex(accent, if v.search_active || !v.filter_query.is_empty() { 0.30 } else if is_crt_card { 0.16 } else { 0.18 }),
     );
+    let badge_txt = if v.search_active || !v.filter_query.is_empty() {
+        "×".to_string()
+    } else {
+        format!("{}", filtered.len())
+    };
     ctx.draw_text(
         rt,
-        &format!("{}", filtered.len()),
+        &badge_txt,
         badge_r,
         if compact_hdr { 9.0 } else { 10.0 },
         true,
@@ -1149,7 +1095,7 @@ pub fn draw_desktop_notes_frame(
             false,
         );
     } else {
-        for (i, item) in filtered.iter().skip(start).take(page_size).enumerate() {
+        for (i, (item, is_pinned)) in filtered.iter().skip(start).take(page_size).enumerate() {
             let ry = list_top + i as f32 * row_h;
             if ry + row_h > foot_y + 2.0 {
                 break;
@@ -1203,6 +1149,10 @@ pub fn draw_desktop_notes_frame(
             if !drew_icon {
                 fill_rounded_rect(rt, ico_r, if is_diegetic { 3.5 } else { 6.5 }, color_hex(accent, 0.18));
                 draw_vector_icon(rt, ctx, fallback_icon, ico_r.inflate(-4.0, -4.0), color_hex(accent, 0.98), 1.15);
+            }
+            if *is_pinned {
+                // Crisp favorite pin dot at top-right corner of the item icon
+                fill_circle(rt, ico_r.right - 1.5, ico_r.top + 1.5, 3.0, color_hex("#E8834B", 0.98));
             }
 
             let tag_r = RectF::new(row_r.right - 50.0, row_r.top + 6.5, row_r.right - 5.0, row_r.bottom - 6.5);

@@ -204,6 +204,7 @@ pub struct AppSettings {
     pub original_wallpaper_backup: String,
     pub login_intro_enabled: bool,
     pub auto_studio_lock_idle_sec: u32,
+    pub pinned_note_paths: Vec<String>,
 }
 
 impl Default for AppSettings {
@@ -261,6 +262,7 @@ impl Default for AppSettings {
             original_wallpaper_backup: String::new(),
             login_intro_enabled: true,
             auto_studio_lock_idle_sec: 0,
+            pinned_note_paths: Vec::new(),
         }
     }
 }

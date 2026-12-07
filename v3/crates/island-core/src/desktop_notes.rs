@@ -145,6 +145,40 @@ pub fn filter_desktop_notes(
         .collect()
 }
 
+/// Filter desktop note items by category + optional case-insensitive substring query,
+/// ordering pinned favorite paths first while preserving alphabetical order within groups.
+pub fn filter_and_sort_desktop_notes<'a>(
+    items: &'a [DesktopNoteItem],
+    category: DesktopNoteCategory,
+    query: &str,
+    pinned_paths: &[String],
+) -> Vec<(&'a DesktopNoteItem, bool)> {
+    let q = query.trim().to_ascii_lowercase();
+    let mut pinned = Vec::new();
+    let mut normal = Vec::new();
+    for it in items {
+        if category != DesktopNoteCategory::All && it.category != category {
+            continue;
+        }
+        if !q.is_empty()
+            && !it.name.to_ascii_lowercase().contains(&q)
+            && !it.ext_label.to_ascii_lowercase().contains(&q)
+        {
+            continue;
+        }
+        let is_pin = pinned_paths
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case(&it.full_path));
+        if is_pin {
+            pinned.push((it, true));
+        } else {
+            normal.push((it, false));
+        }
+    }
+    pinned.extend(normal);
+    pinned
+}
+
 /// Sort desktop note items cleanly: Apps first, then Folders/Archives, then Files; alphabetical within each group.
 pub fn sort_desktop_notes(items: &mut [DesktopNoteItem]) {
     let rank = |c: DesktopNoteCategory| match c {

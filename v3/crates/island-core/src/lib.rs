@@ -8,6 +8,7 @@ pub mod geometry;
 pub mod launcher_index;
 pub mod motion;
 pub mod parsers;
+pub mod scene;
 pub mod settings;
 pub mod spring;
 pub mod state_machine;

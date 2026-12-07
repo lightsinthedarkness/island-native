@@ -10,11 +10,12 @@ use island_core::command_palette::CommandResult;
 use island_core::geometry::{compute_notch_top_y, RectF};
 use island_core::settings::AppSettings;
 use island_core::state_machine::{
-    DeviceAlertEvent, DeviceAlertKind, HudEvent, HudKind, IslandSurface, NotificationItem,
-    UnreadChatEntry,
+    ChatMessageLine, DeviceAlertEvent, DeviceAlertKind, HudEvent, HudKind, IslandSurface,
+    NotificationItem, UnreadChatEntry,
 };
 use island_core::{ClipboardEntry, HardwareSnapshot, MediaSnapshot, ShelfFileItem, TodoItem, WeatherSnapshot};
-use windows::Win32::Graphics::Direct2D::ID2D1RenderTarget;
+use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+use windows::Win32::Graphics::Direct2D::{ID2D1RenderTarget, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE};
 
 #[derive(Debug, Clone)]
 pub struct AgentApprovalView {
@@ -100,6 +101,8 @@ pub struct NotchHitMap {
     pub notif_open_app_btn: RectF,
     pub notif_prev_btn: RectF,
     pub notif_next_btn: RectF,
+    pub notif_chat_viewport: RectF,
+    pub notif_can_scroll_up: bool,
     // Device Alert (Wellness)
     pub wellness_done: RectF,
     pub wellness_snooze: RectF,
@@ -154,6 +157,8 @@ pub struct NotchViewState {
     pub media_accent_hex: String,
     pub current_lyric: String,
     pub active_notification: Option<NotificationItem>,
+    pub notif_chat_history: Vec<ChatMessageLine>,
+    pub notif_chat_scroll: usize,
     pub notif_progress: f32,
     pub notif_queue_pos: usize,
     pub notif_queue_total: usize,
@@ -226,6 +231,8 @@ impl Default for NotchViewState {
             media_accent_hex: "#0A84FF".into(),
             current_lyric: String::new(),
             active_notification: None,
+            notif_chat_history: Vec::new(),
+            notif_chat_scroll: 0,
             notif_progress: 1.0,
             notif_queue_pos: 0,
             notif_queue_total: 0,
@@ -294,8 +301,14 @@ pub fn draw_notch_frame(
 
     // Soft 10-layer concentric shadow
     draw_soft_shadow(rt, main_rect, v.radius, opacity);
-    // Solid black Dynamic Island body
-    fill_rounded_rect(rt, main_rect, v.radius, color_rgba(0, 0, 0, opacity));
+    let is_vintage = settings.active_theme_id.eq_ignore_ascii_case("retro-vintage");
+    // Dynamic Island body (warm forest-charcoal on Retro Vintage, pure obsidian otherwise)
+    let shell_bg = if is_vintage {
+        color_rgba(16, 23, 17, opacity)
+    } else {
+        color_rgba(0, 0, 0, opacity)
+    };
+    fill_rounded_rect(rt, main_rect, v.radius, shell_bg);
 
     // Subtle 1px inner edge highlight
     let border_col = if v.is_cam_active {
@@ -309,6 +322,8 @@ pub fn draw_notch_frame(
         )
     {
         color_rgba(56, 189, 248, 0.34)
+    } else if is_vintage {
+        color_rgba(130, 151, 80, 0.34)
     } else {
         color_rgba(255, 255, 255, 0.08)
     };
@@ -331,13 +346,13 @@ pub fn draw_notch_frame(
         );
         hits.split_pill = sr;
         draw_soft_shadow(rt, sr, d * 0.5, opacity);
-        fill_rounded_rect(rt, sr, d * 0.5, color_rgba(0, 0, 0, opacity));
+        fill_rounded_rect(rt, sr, d * 0.5, shell_bg);
         stroke_rounded_rect(
             rt,
             sr.inflate(-0.5, -0.5),
             (d * 0.5 - 0.5).max(1.0),
             1.0,
-            color_rgba(255, 255, 255, 0.08),
+            border_col,
         );
         draw_split_mini_bars(rt, sr, &v.media_accent_hex, v);
     }
@@ -1019,28 +1034,186 @@ fn draw_notif_expanded(
         false,
     );
 
-    // Message 2-line wrapped Regular 12.5
-    ctx.draw_text_wrapped(
-        rt,
-        &n.message,
-        RectF::new(icon_rect.right + 12.0, rect.top + 49.0, rect.right - 18.0, rect.top + 86.0),
-        12.5,
-        false,
-        color_rgba(229, 229, 234, 0.92 * ca),
-    );
-
-    // Chat / Universal Quick Reply row
+    // Chat / Universal Quick Reply row + Scrollable Multi-Message Thread
     if n.is_chat {
         let reply_y = rect.bottom - 48.0;
         let send_r = RectF::new(rect.right - 46.0, reply_y, rect.right - 14.0, reply_y + 32.0);
         let box_r = RectF::new(rect.left + 16.0, reply_y, send_r.left - 8.0, reply_y + 32.0);
         hits.notif_reply_box = box_r;
         hits.notif_send_btn = send_r;
-        // Clicking header/message area (excluding queue switcher & close btn) opens/focuses the source app
-        hits.notif_open_app_btn = RectF::new(rect.left + 8.0, rect.top + 8.0, open_app_right, reply_y - 4.0);
+        // Only clicking the header opens Telegram; clicking/scrolling inside chat thread never hijacks focus!
+        hits.notif_open_app_btn = RectF::new(rect.left + 8.0, rect.top + 8.0, open_app_right, rect.top + 52.0);
+
+        let chat_area = RectF::new(rect.left + 14.0, rect.top + 54.0, rect.right - 14.0, reply_y - 8.0);
+        hits.notif_chat_viewport = chat_area;
+        let is_vintage = settings.active_theme_id.eq_ignore_ascii_case("retro-vintage");
+        fill_rounded_rect(
+            rt,
+            chat_area,
+            10.0,
+            if is_vintage {
+                color_rgba(130, 151, 80, 0.08 * ca)
+            } else {
+                color_rgba(255, 255, 255, 0.04 * ca)
+            },
+        );
+        stroke_rounded_rect(
+            rt,
+            chat_area.inflate(-0.5, -0.5),
+            10.0,
+            0.8,
+            if is_vintage {
+                color_rgba(130, 151, 80, 0.22 * ca)
+            } else {
+                color_rgba(255, 255, 255, 0.07 * ca)
+            },
+        );
+
+        let fallback_line = [ChatMessageLine {
+            text: n.message.clone(),
+            timestamp_unix_ms: n.timestamp_unix_ms,
+            is_outgoing: false,
+        }];
+        let msgs: &[ChatMessageLine] = if v.notif_chat_history.is_empty() {
+            &fallback_line
+        } else {
+            &v.notif_chat_history
+        };
+        let total = msgs.len();
+        let scroll = v.notif_chat_scroll.min(total.saturating_sub(1));
+        let end_idx = total.saturating_sub(scroll);
+        let max_bubble_w = (chat_area.width() - 34.0).max(120.0);
+
+        // Guard against transient inverted/tiny viewport rects mid-spring animation
+        if chat_area.height() > 20.0 {
+            let clip_rect = D2D_RECT_F {
+                left: chat_area.left + 2.0,
+                top: chat_area.top + 2.0,
+                right: chat_area.right - 2.0,
+                bottom: chat_area.bottom - 2.0,
+            };
+            unsafe {
+                rt.PushAxisAlignedClip(&clip_rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            }
+
+            let mut cursor_y = chat_area.bottom - 6.0;
+            let mut first_drawn_idx = end_idx;
+            let mut drawn_count = 0usize;
+            for idx in (0..end_idx).rev() {
+                let m = &msgs[idx];
+                let display_txt = if m.is_outgoing {
+                    format!("{}  ✓", m.text)
+                } else {
+                    m.text.clone()
+                };
+                let char_len = display_txt.chars().count();
+                let est_lines = ((char_len as f32 / 36.0).ceil() as usize).clamp(1, 3);
+                let bubble_h = 12.0 + est_lines as f32 * 16.0;
+                let bubble_top = cursor_y - bubble_h;
+                if drawn_count > 0 && bubble_top < chat_area.top + 4.0 {
+                    break;
+                }
+                let est_w = ((char_len.min(38) as f32 * 6.8) + 22.0).clamp(58.0, max_bubble_w);
+                let bubble_r = if m.is_outgoing {
+                    let r = chat_area.right - 13.0;
+                    RectF::new((r - est_w).max(chat_area.left + 38.0), bubble_top, r, cursor_y)
+                } else {
+                    let l = chat_area.left + 8.0;
+                    RectF::new(l, bubble_top, (l + est_w).min(chat_area.right - 22.0), cursor_y)
+                };
+
+                if m.is_outgoing {
+                    fill_rounded_rect(rt, bubble_r, 9.0, color_hex(&n.accent_hex, 0.28 * ca));
+                    stroke_rounded_rect(rt, bubble_r.inflate(-0.5, -0.5), 9.0, 0.85, color_hex(&n.accent_hex, 0.56 * ca));
+                } else {
+                    fill_rounded_rect(
+                        rt,
+                        bubble_r,
+                        9.0,
+                        if is_vintage {
+                            color_rgba(32, 43, 34, 0.94 * ca)
+                        } else {
+                            color_rgba(36, 36, 40, 0.94 * ca)
+                        },
+                    );
+                    // Crisp subtle accent edge on incoming bubbles
+                    fill_rounded_rect(
+                        rt,
+                        RectF::new(bubble_r.left + 1.5, bubble_r.top + 5.0, bubble_r.left + 3.5, bubble_r.bottom - 5.0),
+                        1.0,
+                        color_hex(&n.accent_hex, 0.72 * ca),
+                    );
+                }
+                let text_r = RectF::new(
+                    bubble_r.left + if m.is_outgoing { 9.0 } else { 10.0 },
+                    bubble_r.top + 4.0,
+                    bubble_r.right - 8.0,
+                    bubble_r.bottom - 3.0,
+                );
+                ctx.draw_text_wrapped(
+                    rt,
+                    &display_txt,
+                    text_r,
+                    12.0,
+                    false,
+                    color_rgba(244, 246, 242, 0.96 * ca),
+                );
+
+                cursor_y = bubble_top - 5.0;
+                first_drawn_idx = idx;
+                drawn_count += 1;
+                if cursor_y <= chat_area.top + 12.0 {
+                    break;
+                }
+            }
+
+            hits.notif_can_scroll_up = first_drawn_idx > 0;
+
+            // Scrollable hint pill when older messages exist above the visible window
+            if first_drawn_idx > 0 {
+                let hint_txt = format!("↑ {} pesan sebelumnya (scroll)", first_drawn_idx);
+                let hint_r = RectF::new(
+                    chat_area.mid_x() - 96.0,
+                    chat_area.top + 3.0,
+                    chat_area.mid_x() + 96.0,
+                    chat_area.top + 18.0,
+                );
+                fill_rounded_rect(rt, hint_r, 7.5, color_rgba(12, 16, 14, 0.84 * ca));
+                ctx.draw_text(rt, &hint_txt, hint_r, 8.8, true, accent, ALIGN_CENTER, false);
+            }
+
+            // Vertical scroll thumb on right edge whenever conversation overflows viewport
+            if total > drawn_count && drawn_count > 0 {
+                let track_top = chat_area.top + 8.0;
+                let track_bot = chat_area.bottom - 8.0;
+                let track_h = (track_bot - track_top).max(16.0);
+                let thumb_h = ((drawn_count as f32 / total as f32) * track_h).clamp(14.0, track_h);
+                let max_s = (total - drawn_count).max(1) as f32;
+                // scroll=0 -> bottom of track; scroll=max -> top of track
+                let frac_from_top = 1.0 - (scroll as f32 / max_s).clamp(0.0, 1.0);
+                let thumb_y = track_top + frac_from_top * (track_h - thumb_h);
+                let sx = chat_area.right - 5.5;
+                fill_rounded_rect(
+                    rt,
+                    RectF::new(sx, track_top, sx + 2.6, track_bot),
+                    1.3,
+                    color_rgba(255, 255, 255, 0.08 * ca),
+                );
+                fill_rounded_rect(
+                    rt,
+                    RectF::new(sx, thumb_y, sx + 2.6, thumb_y + thumb_h),
+                    1.3,
+                    color_hex(&n.accent_hex, 0.72 * ca),
+                );
+            }
+
+            unsafe {
+                rt.PopAxisAlignedClip();
+            }
+        }
 
         let placeholder = if n.app_name == "Telegram" {
-            format!("Balas ke {}…", n.sender)
+            format!("Balas langsung ke {}… (Enter kirim)", n.sender)
         } else {
             format!("Ketik balasan (salin & buka {})…", n.app_name)
         };
@@ -1059,6 +1232,15 @@ fn draw_notif_expanded(
         fill_rounded_rect(rt, send_r, 16.0, send_col);
         ctx.draw_glyph(rt, "\u{E724}", send_r, 13.5, color_rgba(255, 255, 255, ca));
     } else {
+        // Non-chat notification: 2-line wrapped body
+        ctx.draw_text_wrapped(
+            rt,
+            &n.message,
+            RectF::new(icon_rect.right + 12.0, rect.top + 49.0, rect.right - 18.0, rect.top + 86.0),
+            12.5,
+            false,
+            color_rgba(229, 229, 234, 0.92 * ca),
+        );
         // Clicking anywhere on a non-chat notification card (outside queue switcher & close_btn) opens/focuses the source app
         hits.notif_open_app_btn = RectF::new(rect.left + 8.0, rect.top + 8.0, open_app_right, rect.bottom - 8.0);
     }

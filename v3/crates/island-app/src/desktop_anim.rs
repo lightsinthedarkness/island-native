@@ -1,3 +1,4 @@
+use island_core::scene::LOFI4_SCENE;
 use island_core::settings::AppSettings;
 use island_core::theme::CustomTheme;
 use island_win::bg_anim_draw::{
@@ -13,8 +14,9 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetForegroundWindow, IsZoomed,
-    RegisterClassExW, SetWindowPos, ShowWindow, HWND_BOTTOM, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, WM_WINDOWPOSCHANGING, WINDOWPOS, WNDCLASSEXW,
+    RegisterClassExW, SetWindowPos, ShowWindow, SystemParametersInfoW, HWND_BOTTOM,
+    SPI_GETCLIENTAREAANIMATION, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_WINDOWPOSCHANGING, WINDOWPOS, WNDCLASSEXW,
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
@@ -32,17 +34,12 @@ impl AnimZone {
     fn rect_frac(self, is_vintage: bool) -> (f32, f32, f32, f32) {
         if is_vintage {
             match self {
-                // All 5 living animations aligned to the hand-inked Lo-Fi Green & Sunset Desk:
-                // 1. Sunset blinds golden dust motes + live ticking analog alarm clock
-                Self::LampDust => (0.000, 0.000, 0.220, 0.520),
-                // 2. Sleeping Black Cat #1 under center monitor (organic breathing + floating zzz)
-                Self::CatSleep => (0.280, 0.468, 0.160, 0.160),
-                // 3. Sleeping Black Cat #2 on right shelf (out-of-phase breathing + lamp rim glow)
-                Self::Jellyfish => (0.785, 0.358, 0.172, 0.165),
-                // 4. Right green desk lamp warm glow + Soot Sprite blink & star twinkle
-                Self::Aquarium => (0.840, 0.170, 0.160, 0.340),
-                // 5. Audio-reactive mechanical keyboard coral/sage wave
-                Self::Oscilloscope => (0.162, 0.688, 0.245, 0.112),
+                // Single source of truth from `LOFI4_SCENE`:
+                Self::LampDust => LOFI4_SCENE.anim_blinds_clock.tuple(),
+                Self::CatSleep => LOFI4_SCENE.anim_cat_center.tuple(),
+                Self::Jellyfish => LOFI4_SCENE.anim_cat_right.tuple(),
+                Self::Aquarium => LOFI4_SCENE.anim_lamp_soot.tuple(),
+                Self::Oscilloscope => LOFI4_SCENE.anim_keyboard.tuple(),
             }
         } else {
             match self {
@@ -218,9 +215,24 @@ pub struct DesktopAnimHost {
     overlays: Vec<AnimOverlay>,
     started_at: Instant,
     last_frame: Instant,
+    last_spi_check: Instant,
+    os_anim_enabled: bool,
 }
 
 impl DesktopAnimHost {
+    fn query_os_anim_enabled() -> bool {
+        let mut flag: i32 = 1;
+        unsafe {
+            let _ = SystemParametersInfoW(
+                SPI_GETCLIENTAREAANIMATION,
+                0,
+                Some(&mut flag as *mut i32 as *mut std::ffi::c_void),
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            );
+        }
+        flag != 0
+    }
+
     pub fn create() -> Option<Self> {
         let mut overlays = Vec::with_capacity(5);
         for z in [
@@ -242,6 +254,8 @@ impl DesktopAnimHost {
             overlays,
             started_at: now,
             last_frame: now,
+            last_spi_check: now,
+            os_anim_enabled: Self::query_os_anim_enabled(),
         })
     }
 
@@ -254,26 +268,42 @@ impl DesktopAnimHost {
         theme: &CustomTheme,
         audio_energy: f32,
         fft_bands: &[f32; 12],
+        has_battery: bool,
+        is_charging: bool,
+        battery_percent: i32,
     ) {
-        let fg_maximized = unsafe {
-            let fg = GetForegroundWindow();
-            !fg.0.is_null() && IsZoomed(fg).as_bool()
-        };
-        let should_run = settings.live_bg_anim_enabled
+        let low_battery_pause = has_battery && !is_charging && battery_percent <= 20;
+        let base_ok = settings.live_bg_anim_enabled
             && settings.atelier_wallpaper_enabled
+            && !low_battery_pause
             && (theme.id == "pixel-lab" || theme.id == "retro-vintage")
-            && !fullscreen_hidden
-            && !fg_maximized;
-
-        if !should_run {
+            && !fullscreen_hidden;
+        if !base_ok {
             for ov in &mut self.overlays {
                 ov.hide();
             }
             return;
         }
 
-        // Sync cleanly 1:1 with the 40ms logic timer (~25 FPS silky-smooth ambient motion)
-        if self.last_frame.elapsed().as_millis() < 32 {
+        // Refresh Windows Reduced Motion preference every 5s instead of 25Hz
+        if self.last_spi_check.elapsed().as_secs() >= 5 {
+            self.os_anim_enabled = Self::query_os_anim_enabled();
+            self.last_spi_check = Instant::now();
+        }
+        let fg_maximized = unsafe {
+            let fg = GetForegroundWindow();
+            !fg.0.is_null() && IsZoomed(fg).as_bool()
+        };
+        if !self.os_anim_enabled || fg_maximized {
+            for ov in &mut self.overlays {
+                ov.hide();
+            }
+            return;
+        }
+
+        // Eco ~10 FPS on battery vs smooth ~25 FPS when plugged in / desktop
+        let min_frame_ms: u128 = if has_battery && !is_charging { 100 } else { 32 };
+        if self.last_frame.elapsed().as_millis() < min_frame_ms {
             return;
         }
         self.last_frame = Instant::now();

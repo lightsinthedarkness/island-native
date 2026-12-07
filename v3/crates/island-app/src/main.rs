@@ -71,7 +71,8 @@ use island_win::tray::{
 use std::path::PathBuf;
 use std::time::Instant;
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::RemoteDesktop::{
     WTSRegisterSessionNotification, WTSUnRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION,
@@ -83,14 +84,16 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetMessageW,
-    GetWindowLongPtrW, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos,
+    GetMessageW, GetWindowLongPtrW, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage,
+    RegisterClassExW,
     SetForegroundWindow, SetTimer, SetWindowLongPtrW, ShowWindow, TranslateMessage, CREATESTRUCTW,
-    GWLP_USERDATA, IDC_ARROW, MSG, SW_HIDE, SW_SHOWNOACTIVATE, WM_APP, WM_CHAR, WM_CLOSE,
-    WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ENDSESSION, WM_HOTKEY, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEWHEEL, WM_NCCREATE, WM_QUERYENDSESSION, WM_RBUTTONUP,
-    WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP, WTS_SESSION_LOGON, WTS_SESSION_UNLOCK,
+    GWLP_USERDATA, IDC_ARROW, MSG, SW_HIDE, SW_SHOWNOACTIVATE, WA_INACTIVE, WM_ACTIVATE, WM_APP,
+    WM_CHAR, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ENDSESSION,
+    WM_HOTKEY, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEWHEEL, WM_NCCREATE,
+    WM_QUERYENDSESSION, WM_RBUTTONUP, WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WTS_SESSION_LOGON,
+    WTS_SESSION_UNLOCK,
 };
 
 const CANVAS_W_DIP: u32 = 540;
@@ -308,6 +311,7 @@ impl AppState {
         // Sync media/agent/approval flags into state machine
         let prev_surface = self.sm.current_surface;
         let prev_notif_is_chat = self.sm.active_notification.as_ref().map(|n| n.is_chat);
+        let prev_chat_hist_len = self.sm.active_chat_history().len();
         self.sm.set_media_active(self.view.media.is_active && self.view.media.is_playing);
         self.sm.set_agent_active(self.view.is_agent_active);
         self.sm.set_approval_pending_at(self.view.active_approval.is_some(), now_ms);
@@ -338,7 +342,11 @@ impl AppState {
         }
 
         let cur_notif_is_chat = self.sm.active_notification.as_ref().map(|n| n.is_chat);
-        if self.sm.current_surface != prev_surface || cur_notif_is_chat != prev_notif_is_chat {
+        let cur_chat_hist_len = self.sm.active_chat_history().len();
+        if self.sm.current_surface != prev_surface
+            || cur_notif_is_chat != prev_notif_is_chat
+            || cur_chat_hist_len != prev_chat_hist_len
+        {
             self.sync_target_shape();
         } else {
             self.sync_service_hints();
@@ -406,6 +414,8 @@ impl AppState {
         self.view.is_celebrating = self.bot_companion.is_celebrating(now_ms);
         self.view.is_waving = self.bot_companion.is_wake_waving(now_ms);
         self.view.active_notification = self.sm.active_notification.clone();
+        self.view.notif_chat_history = self.sm.active_chat_history().to_vec();
+        self.view.notif_chat_scroll = self.sm.chat_scroll_offset();
         self.view.notif_progress = self.sm.notification_progress as f32;
         self.view.notif_queue_pos = self.sm.notif_queue_pos();
         self.view.notif_queue_total = self.sm.notif_queue_len();
@@ -510,19 +520,30 @@ impl AppState {
         if txt.is_empty() {
             return;
         }
+        let now_ms = now_unix_ms();
+        let mut keep_open_telegram = false;
         if let Some(n) = self.sm.active_notification.clone() {
+            keep_open_telegram = n.app_name.eq_ignore_ascii_case("Telegram");
             self.send_svc(ServiceCommand::SendQuickReply {
                 app_name: n.app_name,
                 primary_app_id: n.primary_app_id,
                 sender: n.sender,
                 chat_id: n.chat_id,
-                text: txt,
+                text: txt.clone(),
             });
             play_click(self.settings.sfx_enabled);
         }
         self.view.reply_input.clear();
+        if keep_open_telegram && self.sm.append_outgoing_reply(txt, now_ms) {
+            // Stay open inside the Notch with the new outgoing bubble visible & input focused
+            // so the user can keep chatting back-and-forth without opening Telegram!
+            self.set_active_field(ActiveField::Reply);
+            self.sync_target_shape();
+            self.render_now();
+            return;
+        }
         self.set_active_field(ActiveField::None);
-        self.sm.dismiss_notification_at(now_unix_ms());
+        self.sm.dismiss_notification_at(now_ms);
         self.sync_reply_draft_for_active_notif();
         self.sync_target_shape();
         self.render_now();
@@ -1414,6 +1435,7 @@ impl AppState {
         let prev_surface = self.sm.current_surface;
         let prev_notif_id = self.sm.active_notification.as_ref().map(|n| n.id.clone());
         let prev_notif_is_chat = self.sm.active_notification.as_ref().map(|n| n.is_chat);
+        let prev_chat_hist_len = self.sm.active_chat_history().len();
         let prev_queue_state = (
             self.sm.notif_queue_pos(),
             self.sm.notif_queue_len(),
@@ -1430,12 +1452,16 @@ impl AppState {
 
         let cur_notif_id = self.sm.active_notification.as_ref().map(|n| n.id.clone());
         let cur_notif_is_chat = self.sm.active_notification.as_ref().map(|n| n.is_chat);
+        let cur_chat_hist_len = self.sm.active_chat_history().len();
         let cur_queue_state = (
             self.sm.notif_queue_pos(),
             self.sm.notif_queue_len(),
             self.sm.unread_chat_count(),
         );
-        if self.sm.current_surface != prev_surface || cur_notif_is_chat != prev_notif_is_chat {
+        if self.sm.current_surface != prev_surface
+            || cur_notif_is_chat != prev_notif_is_chat
+            || cur_chat_hist_len != prev_chat_hist_len
+        {
             self.sync_target_shape();
         } else if cur_notif_id != prev_notif_id || cur_queue_state != prev_queue_state {
             self.dirty = true;
@@ -2078,7 +2104,7 @@ impl AppState {
             }
         }
 
-        // Tick Living Desktop Micro-Animations (auto-pauses at 0% CPU when maximized/fullscreen or lock screen active)
+        // Tick Living Desktop Micro-Animations (auto-pauses at 0% CPU when maximized/fullscreen, lock screen, low battery <=20%, or Windows Reduced Motion)
         if let Some(mut da) = self.desktop_anim.take() {
             let theme = self.active_theme();
             da.tick(
@@ -2088,6 +2114,9 @@ impl AppState {
                 &theme,
                 self.view.audio_energy,
                 &self.view.fft_bands,
+                self.view.has_battery,
+                self.view.is_charging,
+                self.view.battery_percent,
             );
             self.desktop_anim = Some(da);
         }
@@ -2520,7 +2549,33 @@ unsafe extern "system" fn wnd_proc(
             let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
             if delta != 0 && state.sm.current_surface != IslandSurface::CommandBar {
                 let now_ms = now_unix_ms();
-                if matches!(
+                // Map cursor screen coordinates to Notch canvas DIP coordinates
+                let mut cur_pt = POINT::default();
+                let _ = GetCursorPos(&mut cur_pt);
+                let _ = ScreenToClient(hwnd, &mut cur_pt);
+                let scale = state.dpi_scale.max(0.5);
+                let lx = cur_pt.x as f32 / scale;
+                let ly = cur_pt.y as f32 / scale;
+
+                let is_expanded_chat = state.sm.current_surface == IslandSurface::NotifExpanded
+                    && state.sm.active_notification.as_ref().map(|n| n.is_chat).unwrap_or(false);
+                let in_chat_viewport = !state.hits.notif_chat_viewport.is_empty()
+                    && state.hits.notif_chat_viewport.contains(lx, ly);
+
+                if is_expanded_chat && (in_chat_viewport || state.sm.notif_queue_len() <= 1) {
+                    // Scroll up (delta > 0) only when older messages exist above the visible window;
+                    // scroll down returns toward the latest bubble. Never fall through to cycle_panel_mode
+                    // while wheeling inside the chat viewport!
+                    let can_move = if delta > 0 {
+                        state.hits.notif_can_scroll_up
+                    } else {
+                        state.sm.chat_scroll_offset() > 0
+                    };
+                    if can_move && state.sm.scroll_active_chat(if delta > 0 { 1 } else { -1 }, now_ms)
+                    {
+                        state.render_now();
+                    }
+                } else if matches!(
                     state.sm.current_surface,
                     IslandSurface::NotifExpanded | IslandSurface::NotifCompact
                 ) && state.sm.notif_queue_len() > 1
@@ -2536,7 +2591,12 @@ unsafe extern "system" fn wnd_proc(
                         state.sync_target_shape();
                         state.render_now();
                     }
-                } else if !state.view.reply_input.focused {
+                } else if !state.view.reply_input.focused
+                    && !(matches!(
+                        state.sm.current_surface,
+                        IslandSurface::NotifExpanded | IslandSurface::NotifCompact
+                    ) && in_chat_viewport)
+                {
                     state.sm.cycle_panel_mode(if delta > 0 { -1 } else { 1 }, now_ms);
                     state.sync_reply_draft_for_active_notif();
                     if state.sm.current_surface == IslandSurface::TrayPanel
@@ -2547,6 +2607,28 @@ unsafe extern "system" fn wnd_proc(
                     state.sync_target_shape();
                     state.render_now();
                 }
+            }
+            LRESULT(0)
+        }
+        WM_ACTIVATE => {
+            if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE && !state.modal_open && state.is_typing() {
+                state.set_active_field(ActiveField::None);
+                if state.sm.current_surface == IslandSurface::CommandBar {
+                    state.sm.close_command_bar(now_unix_ms());
+                    state.sync_target_shape();
+                }
+                state.render_now();
+            }
+            LRESULT(0)
+        }
+        WM_KILLFOCUS => {
+            if !state.modal_open && state.is_typing() {
+                state.set_active_field(ActiveField::None);
+                if state.sm.current_surface == IslandSurface::CommandBar {
+                    state.sm.close_command_bar(now_unix_ms());
+                    state.sync_target_shape();
+                }
+                state.render_now();
             }
             LRESULT(0)
         }
@@ -2592,8 +2674,17 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
-        WM_DPICHANGED => {
+        WM_DPICHANGED | 0x007E /* WM_DISPLAYCHANGE */ => {
             state.dirty = true;
+            if let Some(d) = &mut state.dock {
+                d.mark_dirty();
+            }
+            if let Some(w) = &mut state.desktop_widget {
+                w.mark_dirty();
+            }
+            if let Some(n) = &mut state.desktop_notes {
+                n.mark_dirty();
+            }
             state.render_now();
             LRESULT(0)
         }

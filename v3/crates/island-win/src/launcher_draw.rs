@@ -68,14 +68,19 @@ pub fn draw_launcher_frame(
     // Soft editorial ambient elevation
     draw_soft_shadow(rt, panel, rad, 0.55);
 
-    // Deep obsidian shell with subtle hairline rim
+    // Deep obsidian/studio shell with theme-unified hairline rim
+    let is_vintage = v.theme.id.eq_ignore_ascii_case("retro-vintage");
     fill_rounded_rect(rt, panel, rad, color_hex(&v.theme.surface_hex, 0.96));
     stroke_rounded_rect(
         rt,
         panel.inflate(-0.5, -0.5),
         rad,
         1.0,
-        color_rgba(255, 255, 255, 0.12),
+        if is_vintage {
+            color_hex(&v.theme.border_hex, 0.42)
+        } else {
+            color_rgba(255, 255, 255, 0.12)
+        },
     );
 
     // Top Search Header (clean editorial underline, no heavy input box)

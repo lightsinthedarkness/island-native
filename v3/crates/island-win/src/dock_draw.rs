@@ -76,7 +76,13 @@ pub fn draw_dock_frame(
         return hits;
     }
 
-    let accent_hex = &settings.palette().accent_hex;
+    let is_vintage = settings.active_theme_id.eq_ignore_ascii_case("retro-vintage");
+    let palette = settings.palette();
+    let accent_hex = if is_vintage {
+        "#E8834B"
+    } else {
+        palette.accent_hex.as_str()
+    };
 
     // Peek micro-edge capsule when DockBehaviorMode::Peek is tucked at bottom edge
     if v.is_peek_hidden {
@@ -160,21 +166,34 @@ pub fn draw_dock_frame(
     // Silky 10-layer macOS drop shadow under dock glass tray
     draw_soft_shadow(rt, shell_rect, shell_radius, 0.28 * alpha);
 
-    // Translucent dark macOS Sequoia glass body + subtle top inner rim highlight
-    fill_rounded_rect(rt, shell_rect, shell_radius, color_rgba(24, 24, 26, 0.88 * alpha));
+    // Translucent dark macOS Sequoia glass body (forest-ink + olive-sage rim in Retro Vintage)
+    let shell_bg = if is_vintage {
+        color_rgba(20, 29, 21, 0.90 * alpha)
+    } else {
+        color_rgba(24, 24, 26, 0.88 * alpha)
+    };
+    fill_rounded_rect(rt, shell_rect, shell_radius, shell_bg);
     // Soft top specular sheen inside the glass
     fill_rounded_rect(
         rt,
         RectF::new(shell_rect.left + 1.0, shell_rect.top + 1.0, shell_rect.right - 1.0, shell_rect.top + shell_h * 0.48),
         (shell_radius - 1.0).max(8.0),
-        color_rgba(255, 255, 255, 0.035 * alpha),
+        if is_vintage {
+            color_rgba(242, 245, 230, 0.04 * alpha)
+        } else {
+            color_rgba(255, 255, 255, 0.035 * alpha)
+        },
     );
     stroke_rounded_rect(
         rt,
         shell_rect.inflate(-0.5, -0.5),
         shell_radius,
         1.0,
-        color_rgba(255, 255, 255, 0.14 * alpha),
+        if is_vintage {
+            color_rgba(130, 151, 80, 0.36 * alpha)
+        } else {
+            color_rgba(255, 255, 255, 0.14 * alpha)
+        },
     );
 
     // Baseline anchor inside dock so magnified icons grow cleanly upward while bottom stays aligned!

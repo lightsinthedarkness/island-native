@@ -1,12 +1,16 @@
-use island_core::desktop_notes::{filter_desktop_notes, DesktopNoteCategory, DesktopNoteItem};
+use island_core::desktop_notes::{
+    filter_and_sort_desktop_notes, DesktopNoteCategory, DesktopNoteItem,
+};
+use island_core::geometry::RectF;
 use island_core::motion::{DirtyRegion, IRect, Motion, SmoothValue, WheelGlide};
+use island_core::scene::LOFI4_SCENE;
 use island_core::settings::AppSettings;
 use island_core::theme::CustomTheme;
 use island_win::d2d::{D2dContext, LayeredSurface};
 use island_win::services::wallpaper::{open_desktop_item, reveal_in_explorer, scan_desktop_items};
 use island_win::system::{
-    get_primary_screen_info, get_window_dpi_scale, to_wide, track_popup_menu_safely,
-    write_clipboard_text,
+    get_primary_screen_info, get_window_dpi_scale, set_window_no_activate, to_wide,
+    track_popup_menu_safely, write_clipboard_text,
 };
 use island_win::widget_draw::{
     draw_desktop_notes_frame, DesktopNotesHitMap, DesktopNotesView, NOTES_COLLAPSED_H_DIP,
@@ -19,15 +23,17 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_BACK,
+    VK_ESCAPE, VK_RETURN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    GetCursorPos, GetWindowLongPtrW, LoadCursorW, RegisterClassExW, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, CREATESTRUCTW, GWLP_USERDATA, HWND_BOTTOM, IDC_ARROW, MF_SEPARATOR,
-    MF_STRING, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, WM_CAPTURECHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_NCCREATE, WM_RBUTTONUP, WM_WINDOWPOSCHANGING, WINDOWPOS, WNDCLASSEXW,
+    GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, LoadCursorW, RegisterClassExW,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, CREATESTRUCTW,
+    GWLP_USERDATA, HWND_BOTTOM, IDC_ARROW, MF_SEPARATOR, MF_STRING, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_CAPTURECHANGED,
+    WM_CHAR, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NCCREATE, WM_NCDESTROY, WM_RBUTTONUP, WM_WINDOWPOSCHANGING, WINDOWPOS, WNDCLASSEXW,
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
@@ -77,9 +83,9 @@ impl CardSlot {
 
     fn size_dip(self, screen_w: i32, screen_h: i32, is_vintage: bool) -> (u32, u32, usize) {
         if is_vintage {
-            // Exact inner glass rect of the center monitor (`x: 25.21..48.07%, y: 24.07..45.56%`)
-            let total_mon_w = (screen_w as f32 * 0.2286).round().clamp(320.0, 452.0) as u32;
-            let mon_h = (screen_h as f32 * 0.2148).round().clamp(178.0, 240.0) as u32;
+            let mon = LOFI4_SCENE.center_monitor;
+            let total_mon_w = (screen_w as f32 * mon.w).round().clamp(320.0, 452.0) as u32;
+            let mon_h = (screen_h as f32 * mon.h).round().clamp(178.0, 240.0) as u32;
             let half_w = total_mon_w / 2;
             match self {
                 // Edge-to-edge flush split panes filling 100% of the monitor glass with 0px gap!
@@ -87,8 +93,9 @@ impl CardSlot {
                 Self::Docs => (total_mon_w - half_w, mon_h, 4),
                 // Compact dark olive-ink card tucked cleanly on the upper-left sunset Venetian blinds
                 Self::Folders => {
-                    let w = (screen_w as f32 * 0.120).round().clamp(178.0, 234.0) as u32;
-                    let h = (screen_h as f32 * 0.228).round().clamp(188.0, 248.0) as u32;
+                    let bl = LOFI4_SCENE.left_blinds_card;
+                    let w = (screen_w as f32 * bl.w).round().clamp(178.0, 234.0) as u32;
+                    let h = (screen_h as f32 * bl.h).round().clamp(188.0, 248.0) as u32;
                     (w, h, 4)
                 }
             }
@@ -102,13 +109,13 @@ impl CardSlot {
 
     fn default_pos_dip(self, screen_w: i32, screen_h: i32, is_vintage: bool) -> (i32, i32) {
         if is_vintage {
-            // Exact inner glass origin of the center monitor (`x: 25.21%, y: 24.07%`)
-            // so PROGRAM & DOKUMEN touch edge-to-edge and fit flush inside the green monitor bezel!
+            let mon = LOFI4_SCENE.center_monitor;
+            let bl = LOFI4_SCENE.left_blinds_card;
             let (apps_w, _, _) = Self::Apps.size_dip(screen_w, screen_h, true);
-            let mon_x = (screen_w as f32 * 0.2521).round() as i32;
-            let mon_y = (screen_h as f32 * 0.2407).round() as i32;
-            let blind_x = (screen_w as f32 * 0.008).round().max(8.0) as i32;
-            let blind_y = (screen_h as f32 * 0.024).round().max(18.0) as i32;
+            let mon_x = (screen_w as f32 * mon.x).round() as i32;
+            let mon_y = (screen_h as f32 * mon.y).round() as i32;
+            let blind_x = (screen_w as f32 * bl.x).round().max(8.0) as i32;
+            let blind_y = (screen_h as f32 * bl.y).round().max(18.0) as i32;
             match self {
                 Self::Apps => (mon_x, mon_y),
                 Self::Docs => (mon_x + apps_w as i32, mon_y),
@@ -193,6 +200,16 @@ struct NotesShared {
     drag_finished: Option<(i32, i32)>,
     dpi_scale: f32,
     width_dip: f32,
+    drag_max_x: f32,
+    drag_max_y: f32,
+    search_btn: RectF,
+    has_filter_query: bool,
+    search_active: bool,
+    pending_chars: Vec<char>,
+    pending_backspace: usize,
+    pending_escape: bool,
+    pending_enter: bool,
+    focus_lost: bool,
 }
 
 struct SingleNoteCard {
@@ -244,6 +261,16 @@ impl SingleNoteCard {
             drag_finished: None,
             dpi_scale: scale,
             width_dip: w_dip as f32,
+            drag_max_x: (w_dip as f32 - 96.0).max(40.0),
+            drag_max_y: 35.0,
+            search_btn: RectF::EMPTY,
+            has_filter_query: false,
+            search_active: false,
+            pending_chars: Vec::new(),
+            pending_backspace: 0,
+            pending_escape: false,
+            pending_enter: false,
+            focus_lost: false,
         });
 
         let hwnd = unsafe {
@@ -291,6 +318,9 @@ impl SingleNoteCard {
             card_accent_hex: slot.accent_hex().into(),
             theme: CustomTheme::pixel_lab(),
             accent_hex: settings.accent_hex.clone(),
+            pinned_paths: settings.pinned_note_paths.clone(),
+            filter_query: String::new(),
+            search_active: false,
         };
 
         Some(Self {
@@ -333,6 +363,27 @@ impl SingleNoteCard {
         self.dirty = true;
     }
 
+    fn set_search_mode(&mut self, active: bool, clear_query: bool) {
+        self.view.search_active = active;
+        self.shared.search_active = active;
+        if clear_query && !self.view.filter_query.is_empty() {
+            self.view.filter_query.clear();
+            self.view.page = 0;
+        }
+        if active && self.view.collapsed {
+            self.view.collapsed = false;
+        }
+        set_window_no_activate(self.hwnd, !active);
+        if active {
+            unsafe {
+                let _ = SetForegroundWindow(self.hwnd);
+                let _ = SetFocus(self.hwnd);
+            }
+        }
+        self.full_dirty = true;
+        self.dirty = true;
+    }
+
     fn tick(
         &mut self,
         d2d: &D2dContext,
@@ -341,6 +392,9 @@ impl SingleNoteCard {
         theme: &CustomTheme,
     ) -> (DesktopNotesAction, bool) {
         if !settings.desktop_notes_enabled || fullscreen_hidden {
+            if self.view.search_active {
+                self.set_search_mode(false, false);
+            }
             if self.visible_on_screen {
                 unsafe {
                     let _ = ShowWindow(self.hwnd, SW_HIDE);
@@ -350,6 +404,11 @@ impl SingleNoteCard {
             return (DesktopNotesAction::None, false);
         }
 
+        // Guard against stuck WS_EX_NOACTIVATE cleared if OS denied foreground activation
+        if self.view.search_active && unsafe { GetForegroundWindow() } != self.hwnd {
+            self.set_search_mode(false, false);
+        }
+
         let mut action = DesktopNotesAction::None;
         let mut want_refresh = false;
 
@@ -357,6 +416,60 @@ impl SingleNoteCard {
             self.slot.set_pos(settings, fx.clamp(8, 2800), fy.clamp(12, 1600));
             action = DesktopNotesAction::SavePosition;
             self.dirty = true;
+        }
+
+        if self.view.pinned_paths != settings.pinned_note_paths {
+            self.view.pinned_paths = settings.pinned_note_paths.clone();
+            self.full_dirty = true;
+            self.dirty = true;
+        }
+
+        // Handle inline quick-search typing & focus exit
+        if self.shared.focus_lost {
+            self.shared.focus_lost = false;
+            if self.view.search_active {
+                self.set_search_mode(false, false);
+            }
+        }
+        if self.shared.pending_escape {
+            self.shared.pending_escape = false;
+            self.set_search_mode(false, true);
+        }
+        if self.shared.pending_enter {
+            self.shared.pending_enter = false;
+            if self.view.search_active {
+                self.set_search_mode(false, false);
+            }
+        }
+        if self.shared.pending_backspace > 0 {
+            let count = self.shared.pending_backspace;
+            self.shared.pending_backspace = 0;
+            let mut changed = false;
+            for _ in 0..count {
+                if self.view.filter_query.pop().is_some() {
+                    changed = true;
+                }
+            }
+            if changed {
+                self.view.page = 0;
+                self.full_dirty = true;
+                self.dirty = true;
+            }
+        }
+        if !self.shared.pending_chars.is_empty() {
+            let chars: Vec<char> = self.shared.pending_chars.drain(..).collect();
+            let mut changed = false;
+            for ch in chars {
+                if !ch.is_control() && self.view.filter_query.chars().count() < 28 {
+                    self.view.filter_query.push(ch);
+                    changed = true;
+                }
+            }
+            if changed {
+                self.view.page = 0;
+                self.full_dirty = true;
+                self.dirty = true;
+            }
         }
 
         // Row hover detection (zero-alloc)
@@ -435,7 +548,13 @@ impl SingleNoteCard {
         }
         if self.wheel_glide.is_active() {
             self.wheel_accum += self.wheel_glide.tick(dt_sec);
-            let filtered_len = filter_desktop_notes(&self.view.items, self.view.category).len();
+            let filtered_len = filter_and_sort_desktop_notes(
+                &self.view.items,
+                self.view.category,
+                &self.view.filter_query,
+                &self.view.pinned_paths,
+            )
+            .len();
             let ps = self.view.page_size.max(3);
             let total_pages = (filtered_len.max(1) + ps - 1) / ps;
             while self.wheel_accum >= 0.55 {
@@ -464,7 +583,21 @@ impl SingleNoteCard {
 
         // Left-click actions
         if let Some((x, y)) = self.shared.pending_click.take() {
-            if !self.hits.collapse_btn.is_empty() && self.hits.collapse_btn.contains(x, y) {
+            if !self.hits.search_btn.is_empty() && self.hits.search_btn.contains(x, y) {
+                if self.view.search_active {
+                    self.set_search_mode(false, true);
+                } else if !self.view.filter_query.is_empty() {
+                    self.view.filter_query.clear();
+                    self.view.page = 0;
+                    self.full_dirty = true;
+                    self.dirty = true;
+                } else {
+                    self.set_search_mode(true, false);
+                }
+            } else if !self.hits.collapse_btn.is_empty() && self.hits.collapse_btn.contains(x, y) {
+                if self.view.search_active {
+                    self.set_search_mode(false, false);
+                }
                 self.view.collapsed = !self.view.collapsed;
                 self.dirty = true;
             } else if !self.hits.refresh_btn.is_empty() && self.hits.refresh_btn.contains(x, y) {
@@ -477,7 +610,13 @@ impl SingleNoteCard {
                     self.dirty = true;
                 }
             } else if !self.hits.next_page_btn.is_empty() && self.hits.next_page_btn.contains(x, y) {
-                let filtered_len = filter_desktop_notes(&self.view.items, self.view.category).len();
+                let filtered_len = filter_and_sort_desktop_notes(
+                    &self.view.items,
+                    self.view.category,
+                    &self.view.filter_query,
+                    &self.view.pinned_paths,
+                )
+                .len();
                 let ps = self.view.page_size.max(3);
                 let total_pages = (filtered_len.max(1) + ps - 1) / ps;
                 if self.view.page + 1 < total_pages {
@@ -508,7 +647,13 @@ impl SingleNoteCard {
                 .iter()
                 .find(|(r, _)| r.contains(x, y))
                 .map(|(_, p)| p.clone());
-            match show_note_context_menu(self.hwnd, sx, sy, hit_path.as_deref()) {
+            let is_pinned = hit_path.as_deref().is_some_and(|p| {
+                settings
+                    .pinned_note_paths
+                    .iter()
+                    .any(|pin| pin.eq_ignore_ascii_case(p))
+            });
+            match show_note_context_menu(self.hwnd, sx, sy, hit_path.as_deref(), is_pinned) {
                 1 => {
                     if let Some(p) = hit_path {
                         let _ = open_desktop_item(&p);
@@ -535,6 +680,24 @@ impl SingleNoteCard {
                 6 => {
                     action = DesktopNotesAction::ResetAllWidgetPositions;
                 }
+                7 => {
+                    if let Some(p) = hit_path {
+                        if let Some(pos) = settings
+                            .pinned_note_paths
+                            .iter()
+                            .position(|pin| pin.eq_ignore_ascii_case(&p))
+                        {
+                            settings.pinned_note_paths.remove(pos);
+                        } else {
+                            settings.pinned_note_paths.push(p);
+                        }
+                        self.view.pinned_paths = settings.pinned_note_paths.clone();
+                        self.view.page = 0;
+                        self.full_dirty = true;
+                        self.dirty = true;
+                        action = DesktopNotesAction::SavePosition;
+                    }
+                }
                 _ => {}
             }
         }
@@ -546,6 +709,9 @@ impl SingleNoteCard {
         self.view.items.len().hash(&mut non_hover_hasher);
         self.view.page.hash(&mut non_hover_hasher);
         self.view.collapsed.hash(&mut non_hover_hasher);
+        self.view.filter_query.hash(&mut non_hover_hasher);
+        self.view.search_active.hash(&mut non_hover_hasher);
+        settings.pinned_note_paths.hash(&mut non_hover_hasher);
         h_int.hash(&mut non_hover_hasher);
         settings.clean_desktop_icons.hash(&mut non_hover_hasher);
         theme.id.hash(&mut non_hover_hasher);
@@ -635,6 +801,10 @@ impl SingleNoteCard {
             },
         );
         self.hits = new_hits;
+        self.shared.drag_max_x = self.hits.drag_header.right;
+        self.shared.drag_max_y = self.hits.drag_header.bottom.max(30.0);
+        self.shared.search_btn = self.hits.search_btn;
+        self.shared.has_filter_query = !self.view.filter_query.is_empty();
         self.dirty_region.clear();
         self.full_dirty = false;
 
@@ -665,13 +835,32 @@ impl Drop for SingleNoteCard {
     }
 }
 
-fn show_note_context_menu(hwnd: HWND, sx: i32, sy: i32, item_path: Option<&str>) -> u32 {
+fn show_note_context_menu(
+    hwnd: HWND,
+    sx: i32,
+    sy: i32,
+    item_path: Option<&str>,
+    is_pinned: bool,
+) -> u32 {
     unsafe {
         let Ok(hmenu) = CreatePopupMenu() else {
             return 0;
         };
         if item_path.is_some() {
             let _ = AppendMenuW(hmenu, MF_STRING, 1, PCWSTR(to_wide("Buka").as_ptr()));
+            let _ = AppendMenuW(
+                hmenu,
+                MF_STRING,
+                7,
+                PCWSTR(
+                    to_wide(if is_pinned {
+                        "Lepas Sematan"
+                    } else {
+                        "Sematkan di Atas"
+                    })
+                    .as_ptr(),
+                ),
+            );
             let _ = AppendMenuW(
                 hmenu,
                 MF_STRING,
@@ -781,8 +970,14 @@ unsafe extern "system" fn notes_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     if msg == WM_NCCREATE {
-        let cs = &*(lparam.0 as *const CREATESTRUCTW);
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+        if lparam.0 != 0 {
+            let cs = &*(lparam.0 as *const CREATESTRUCTW);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+        }
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    if msg == WM_NCDESTROY {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut NotesShared;
@@ -790,8 +985,10 @@ unsafe extern "system" fn notes_wnd_proc(
         let st = &mut *ptr;
         match msg {
             WM_WINDOWPOSCHANGING => {
-                let wp = &mut *(lparam.0 as *mut WINDOWPOS);
-                wp.hwndInsertAfter = HWND_BOTTOM;
+                if lparam.0 != 0 {
+                    let wp = &mut *(lparam.0 as *mut WINDOWPOS);
+                    wp.hwndInsertAfter = HWND_BOTTOM;
+                }
                 return LRESULT(0);
             }
             WM_MOUSEWHEEL => {
@@ -799,10 +996,47 @@ unsafe extern "system" fn notes_wnd_proc(
                 st.wheel_delta += delta as i32;
                 return LRESULT(0);
             }
+            WM_CHAR => {
+                if st.search_active {
+                    if let Some(ch) = char::from_u32(wparam.0 as u32) {
+                        if !ch.is_control() {
+                            st.pending_chars.push(ch);
+                        }
+                    }
+                    return LRESULT(0);
+                }
+            }
+            WM_KEYDOWN => {
+                if st.search_active {
+                    let vk = wparam.0 as u16;
+                    if vk == VK_BACK.0 {
+                        st.pending_backspace = st.pending_backspace.saturating_add(1);
+                        return LRESULT(0);
+                    } else if vk == VK_ESCAPE.0 {
+                        st.pending_escape = true;
+                        return LRESULT(0);
+                    } else if vk == VK_RETURN.0 {
+                        st.pending_enter = true;
+                        return LRESULT(0);
+                    }
+                }
+            }
+            WM_KILLFOCUS => {
+                st.focus_lost = true;
+                return LRESULT(0);
+            }
             WM_LBUTTONDOWN => {
                 let x = ((lparam.0 & 0xFFFF) as i16) as f32 / st.dpi_scale.max(0.5);
                 let y = (((lparam.0 >> 16) & 0xFFFF) as i16) as f32 / st.dpi_scale.max(0.5);
-                if y <= 44.0 && x < (st.width_dip - 68.0) {
+                if !st.search_btn.is_empty() && st.search_btn.contains(x, y) {
+                    // Activate focus synchronously inside user click so Windows allows SetForegroundWindow
+                    if !st.search_active && !st.has_filter_query {
+                        set_window_no_activate(hwnd, false);
+                        let _ = SetForegroundWindow(hwnd);
+                        let _ = SetFocus(hwnd);
+                    }
+                    st.pending_click = Some((x, y));
+                } else if !st.search_active && y <= st.drag_max_y && x < st.drag_max_x {
                     let mut pt = POINT::default();
                     let _ = GetCursorPos(&mut pt);
                     st.dragging = true;

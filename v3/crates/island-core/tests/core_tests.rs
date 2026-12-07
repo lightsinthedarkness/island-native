@@ -1,8 +1,10 @@
 use island_core::bot::*;
 use island_core::command_palette::*;
+use island_core::desktop_notes::*;
 use island_core::fft::*;
 use island_core::geometry::*;
 use island_core::parsers::*;
+use island_core::scene::*;
 use island_core::settings::*;
 use island_core::spring::*;
 use island_core::state_machine::*;
@@ -524,7 +526,7 @@ fn state_machine_notif_compact_split_hud_alert_approval_and_panels() {
     assert_eq!(sm.current_surface, IslandSurface::NotifExpanded);
     let chat_shape = sm.compute_shape(&settings);
     assert!((chat_shape.width - 440.0).abs() < 0.01);
-    assert!((chat_shape.height - 150.0).abs() < 0.01);
+    assert!((chat_shape.height - 176.0).abs() < 0.01);
 
     // After NotifExpandSeconds (4.2s) -> NotifCompact with split pill (since media is active)
     sm.tick(14_500, &settings, false);
@@ -1084,4 +1086,151 @@ fn persistent_unread_inbox_archives_on_timeout_merges_and_reopens_cleanly() {
     assert!(sm.open_unread_inbox_queue(70_000));
     assert_eq!(sm.notif_queue_len(), 20);
     assert_eq!(sm.unread_conversation_count(), 5);
+}
+
+// =========================================================================
+// 11. Scrollable Multi-Message Telegram Chat, Outgoing Reply & Scene/Pin Upgrades
+// =========================================================================
+
+#[test]
+fn telegram_multi_message_history_scroll_and_live_outgoing_reply() {
+    let settings = AppSettings::default();
+    let mut sm = DynamicIslandStateMachine::default();
+    let mk_tg = |id: &str, msg: &str, ts: i64| NotificationItem {
+        id: id.into(),
+        app_name: "Telegram".into(),
+        primary_app_id: "Telegram.Desktop".into(),
+        sender: "Rina".into(),
+        message: msg.into(),
+        timestamp_unix_ms: ts,
+        is_chat: true,
+        accent_hex: "#2AABEE".into(),
+        chat_id: 4242,
+    };
+
+    // 1st message -> history len 1, expanded height 176 (fits 1..3-line single bubble cleanly)
+    assert!(sm.push_notification(mk_tg("m1", "Halo bang", 10_000), 10_000));
+    assert_eq!(sm.active_chat_history().len(), 1);
+    let s1 = sm.compute_shape(&settings);
+    assert!((s1.height - 176.0).abs() < 0.01);
+
+    // 2nd message from SAME sender -> preserves BOTH messages (no truncation bug!), height grows to 214
+    assert!(sm.push_notification(mk_tg("m2", "Jadi meeting jam 3?", 10_200), 10_200));
+    assert_eq!(sm.active_chat_history().len(), 2);
+    assert_eq!(sm.active_chat_history()[0].text, "Halo bang");
+    assert_eq!(sm.active_chat_history()[1].text, "Jadi meeting jam 3?");
+    let s2 = sm.compute_shape(&settings);
+    assert!((s2.height - 214.0).abs() < 0.01);
+
+    // 3rd, 4th, 5th messages -> full history preserved, height expands to 256, scroll starts at bottom (0)
+    assert!(sm.push_notification(mk_tg("m3", "Sekalian bawa dokumen", 10_400), 10_400));
+    assert!(sm.push_notification(mk_tg("m4", "Atau mau online aja?", 10_600), 10_600));
+    assert!(sm.push_notification(mk_tg("m5", "Kabarin ya", 10_800), 10_800));
+    assert_eq!(sm.active_chat_history().len(), 5);
+    assert_eq!(sm.chat_scroll_offset(), 0);
+    let s5 = sm.compute_shape(&settings);
+    assert!((s5.height - 256.0).abs() < 0.01);
+
+    // Scrolling up reveals older messages and clamps safely to history.len() - 1
+    assert!(sm.scroll_active_chat(2, 11_000));
+    assert_eq!(sm.chat_scroll_offset(), 2);
+    assert!(sm.scroll_active_chat(100, 11_100));
+    assert_eq!(sm.chat_scroll_offset(), 4);
+    assert!(!sm.scroll_active_chat(1, 11_200)); // already at oldest
+
+    // Scrolling back down to latest
+    assert!(sm.scroll_active_chat(-10, 11_300));
+    assert_eq!(sm.chat_scroll_offset(), 0);
+
+    // Outgoing quick-reply appends a right-aligned sent bubble and keeps chat open & at bottom
+    assert!(sm.append_outgoing_reply("Oke gas, online jam 3!".to_string(), 12_000));
+    assert_eq!(sm.current_surface, IslandSurface::NotifExpanded);
+    assert_eq!(sm.chat_scroll_offset(), 0);
+    let hist = sm.active_chat_history();
+    assert_eq!(hist.len(), 6);
+    assert!(hist[5].is_outgoing);
+    assert_eq!(hist[5].text, "Oke gas, online jam 3!");
+    assert!(!hist[0].is_outgoing);
+
+    // Natural expiry archives ALL 6 messages in unread_inbox, and reopening restores all 6
+    sm.tick(25_000, &settings, false); // NotifExpanded -> NotifCompact
+    sm.tick(35_000, &settings, false); // NotifCompact -> Idle (archived)
+    assert_eq!(sm.unread_inbox().len(), 1);
+    assert_eq!(sm.unread_inbox()[0].history.len(), 6);
+
+    assert!(sm.open_unread_inbox_queue(40_000));
+    assert_eq!(sm.active_chat_history().len(), 6);
+    assert_eq!(sm.active_chat_history()[0].text, "Halo bang");
+    assert!(sm.active_chat_history()[5].is_outgoing);
+
+    // Regression: reopen_notification from unread_inbox with >=2 incoming + 1 outgoing must NOT duplicate lines
+    sm.tick(55_000, &settings, false);
+    sm.tick(65_000, &settings, false);
+    assert_eq!(sm.unread_inbox().len(), 1);
+    let archived_item = sm.unread_inbox()[0].item.clone();
+    sm.reopen_notification(archived_item, 70_000);
+    assert_eq!(sm.active_chat_history().len(), 6);
+    assert!(sm.active_chat_history()[5].is_outgoing);
+    assert_eq!(sm.active_chat_history()[5].text, "Oke gas, online jam 3!");
+
+    // Regression: two identical consecutive same-source messages (e.g. "[Foto]" x2) both appear in bubbles
+    assert!(sm.push_notification(mk_tg("p1", "[Foto]", 80_000), 80_000));
+    assert!(sm.push_notification(mk_tg("p2", "[Foto]", 80_200), 80_200));
+    assert_eq!(sm.active_chat_history().len(), 8);
+    assert_eq!(sm.active_chat_history()[6].text, "[Foto]");
+    assert_eq!(sm.active_chat_history()[7].text, "[Foto]");
+}
+
+#[test]
+fn desktop_notes_pin_ordering_and_quick_filter() {
+    let mk_item = |name: &str, path: &str, cat: DesktopNoteCategory| DesktopNoteItem {
+        name: name.into(),
+        full_path: path.into(),
+        ext_label: "APP".into(),
+        category: cat,
+        is_dir: false,
+        icon_png: None,
+    };
+    let items = vec![
+        mk_item("Arc", r"C:\Desk\Arc.lnk", DesktopNoteCategory::Apps),
+        mk_item("Brave", r"C:\Desk\Brave.lnk", DesktopNoteCategory::Apps),
+        mk_item("Zed", r"C:\Desk\Zed.lnk", DesktopNoteCategory::Apps),
+        mk_item("Notes.txt", r"C:\Desk\Notes.txt", DesktopNoteCategory::Files),
+    ];
+    let pinned = vec![r"c:\desk\zed.lnk".to_string()]; // case-insensitive Windows path match
+
+    // Pinned item floats to the top while remaining items preserve alphabetical order
+    let ordered = filter_and_sort_desktop_notes(&items, DesktopNoteCategory::Apps, "", &pinned);
+    assert_eq!(ordered.len(), 3);
+    assert_eq!(ordered[0].0.name, "Zed");
+    assert!(ordered[0].1);
+    assert_eq!(ordered[1].0.name, "Arc");
+    assert!(!ordered[1].1);
+    assert_eq!(ordered[2].0.name, "Brave");
+    assert!(!ordered[2].1);
+
+    // Case-insensitive query filters both name and ext_label
+    let searched = filter_and_sort_desktop_notes(&items, DesktopNoteCategory::Apps, "rav", &pinned);
+    assert_eq!(searched.len(), 1);
+    assert_eq!(searched[0].0.name, "Brave");
+}
+
+#[test]
+fn lofi4_scene_anchors_stay_within_normalized_bounds() {
+    let rects = [
+        LOFI4_SCENE.wall_calendar,
+        LOFI4_SCENE.center_monitor,
+        LOFI4_SCENE.laptop_screen,
+        LOFI4_SCENE.left_blinds_card,
+        LOFI4_SCENE.anim_blinds_clock,
+        LOFI4_SCENE.anim_cat_center,
+        LOFI4_SCENE.anim_cat_right,
+        LOFI4_SCENE.anim_lamp_soot,
+        LOFI4_SCENE.anim_keyboard,
+    ];
+    for r in rects {
+        assert!(r.x >= 0.0 && r.y >= 0.0, "negative origin: {:?}", r);
+        assert!(r.w > 0.0 && r.h > 0.0, "non-positive size: {:?}", r);
+        assert!(r.right() <= 1.001 && r.bottom() <= 1.001, "exceeds 1.0: {:?}", r);
+    }
 }

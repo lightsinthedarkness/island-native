@@ -108,10 +108,18 @@ pub struct DeviceAlertEvent {
     pub timestamp_ms: i64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatMessageLine {
+    pub text: String,
+    pub timestamp_unix_ms: i64,
+    pub is_outgoing: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnreadChatEntry {
     pub item: NotificationItem,
     pub unread_count: u32,
+    pub history: Vec<ChatMessageLine>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,11 +127,65 @@ struct QueuedNotification {
     item: NotificationItem,
     burst_count: u32,
     last_pushed_ms: i64,
+    history: Vec<ChatMessageLine>,
 }
 
 const MAX_NOTIF_QUEUE: usize = 20;
 const MAX_UNREAD_INBOX: usize = 25;
+const MAX_CHAT_HISTORY: usize = 24;
 const NOTIF_DEDUPE_WINDOW_MS: i64 = 3_500;
+
+fn seed_chat_history(item: &NotificationItem) -> Vec<ChatMessageLine> {
+    let mut out = Vec::new();
+    for part in item.message.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        out.push(ChatMessageLine {
+            text: part.to_string(),
+            timestamp_unix_ms: item.timestamp_unix_ms,
+            is_outgoing: false,
+        });
+    }
+    if out.len() > MAX_CHAT_HISTORY {
+        let excess = out.len() - MAX_CHAT_HISTORY;
+        out.drain(0..excess);
+    }
+    out
+}
+
+fn push_chat_history_lines(
+    dst: &mut Vec<ChatMessageLine>,
+    incoming: &[ChatMessageLine],
+    dedupe_last: bool,
+) {
+    for line in incoming {
+        let txt = line.text.trim();
+        if txt.is_empty() {
+            continue;
+        }
+        // Optional dedupe against the immediately preceding line (used for replay/reopen paths)
+        if dedupe_last {
+            let dup = dst
+                .last()
+                .map(|prev| {
+                    prev.is_outgoing == line.is_outgoing
+                        && prev.text.eq_ignore_ascii_case(txt)
+                        && (prev.timestamp_unix_ms - line.timestamp_unix_ms).abs() <= 1_000
+                })
+                .unwrap_or(false);
+            if dup {
+                continue;
+            }
+        }
+        dst.push(ChatMessageLine {
+            text: txt.to_string(),
+            timestamp_unix_ms: line.timestamp_unix_ms,
+            is_outgoing: line.is_outgoing,
+        });
+    }
+    if dst.len() > MAX_CHAT_HISTORY {
+        let excess = dst.len() - MAX_CHAT_HISTORY;
+        dst.drain(0..excess);
+    }
+}
 
 fn notif_source_tag(id: &str) -> &'static str {
     if id.starts_with("td_") {
@@ -187,6 +249,7 @@ pub struct DynamicIslandStateMachine {
     manual_panel_mode: i32,
     notif_queue: Vec<QueuedNotification>,
     active_notif_idx: usize,
+    chat_scroll_offset: usize,
     unread_inbox: Vec<UnreadChatEntry>,
     recent_notif_fingerprints: Vec<(String, String, String, String, i64)>,
     pub current_surface: IslandSurface,
@@ -215,6 +278,7 @@ impl Default for DynamicIslandStateMachine {
             manual_panel_mode: 0,
             notif_queue: Vec::new(),
             active_notif_idx: 0,
+            chat_scroll_offset: 0,
             unread_inbox: Vec::new(),
             recent_notif_fingerprints: Vec::new(),
             current_surface: IslandSurface::Idle,
@@ -302,11 +366,21 @@ impl DynamicIslandStateMachine {
         }
     }
 
-    fn archive_to_unread_inbox(&mut self, item: NotificationItem, count: u32) {
+    fn archive_to_unread_inbox(
+        &mut self,
+        item: NotificationItem,
+        count: u32,
+        history: Vec<ChatMessageLine>,
+    ) {
         if !item.is_chat {
             return;
         }
         let add = count.max(1);
+        let incoming_hist = if history.is_empty() {
+            seed_chat_history(&item)
+        } else {
+            history
+        };
         if let Some(pos) = self
             .unread_inbox
             .iter()
@@ -319,6 +393,7 @@ impl DynamicIslandStateMachine {
                 existing.item.chat_id = item.chat_id;
             }
             existing.item.message = merge_chat_preview(&existing.item.message, &item.message);
+            push_chat_history_lines(&mut existing.history, &incoming_hist, true);
             existing.unread_count = existing.unread_count.saturating_add(add);
             self.unread_inbox.insert(0, existing);
         } else {
@@ -327,6 +402,7 @@ impl DynamicIslandStateMachine {
                 UnreadChatEntry {
                     item,
                     unread_count: add,
+                    history: incoming_hist,
                 },
             );
             if self.unread_inbox.len() > MAX_UNREAD_INBOX {
@@ -338,9 +414,10 @@ impl DynamicIslandStateMachine {
     fn archive_pending_queue_to_inbox(&mut self) {
         let drained: Vec<QueuedNotification> = self.notif_queue.drain(..).collect();
         self.active_notif_idx = 0;
+        self.chat_scroll_offset = 0;
         self.active_notification = None;
         for q in drained {
-            self.archive_to_unread_inbox(q.item, q.burst_count);
+            self.archive_to_unread_inbox(q.item, q.burst_count, q.history);
         }
     }
 
@@ -384,10 +461,16 @@ impl DynamicIslandStateMachine {
         let take_n = self.unread_inbox.len().min(MAX_NOTIF_QUEUE);
         let entries: Vec<UnreadChatEntry> = self.unread_inbox.drain(..take_n).collect();
         for entry in entries {
+            let hist = if entry.history.is_empty() {
+                seed_chat_history(&entry.item)
+            } else {
+                entry.history
+            };
             self.notif_queue.push(QueuedNotification {
                 item: entry.item,
                 burst_count: entry.unread_count.max(1),
                 last_pushed_ms: now_ms,
+                history: hist,
             });
         }
         self.activate_queued_notification(0, now_ms, NotchSpring::Expand);
@@ -530,6 +613,66 @@ impl DynamicIslandStateMachine {
             .unwrap_or(0)
     }
 
+    /// Full chronological chat message history for the currently active notification (oldest -> newest).
+    pub fn active_chat_history(&self) -> &[ChatMessageLine] {
+        self.notif_queue
+            .get(self.active_notif_idx)
+            .map(|q| q.history.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Lines scrolled upward from the newest message (`0` = pinned to bottom/latest).
+    pub fn chat_scroll_offset(&self) -> usize {
+        self.chat_scroll_offset
+    }
+
+    /// Scroll the active chat history up (`delta_lines > 0` = older messages) or down (`< 0` = newer).
+    pub fn scroll_active_chat(&mut self, delta_lines: i32, now_ms: i64) -> bool {
+        let total = self.active_chat_history().len();
+        if total <= 1 {
+            self.chat_scroll_offset = 0;
+            return false;
+        }
+        let max_scroll = total.saturating_sub(1);
+        let prev = self.chat_scroll_offset;
+        if delta_lines > 0 {
+            self.chat_scroll_offset = prev.saturating_add(delta_lines as usize).min(max_scroll);
+        } else if delta_lines < 0 {
+            self.chat_scroll_offset = prev.saturating_sub(delta_lines.unsigned_abs() as usize);
+        }
+        self.notif_entered_ms = now_ms;
+        self.notification_progress = 1.0;
+        self.last_interaction_ms = Some(now_ms);
+        self.chat_scroll_offset != prev
+    }
+
+    /// Append the user's own sent reply directly into the active Notch chat thread so they can
+    /// continue chatting seamlessly inside the Notch without opening Telegram.
+    pub fn append_outgoing_reply(&mut self, text: String, now_ms: i64) -> bool {
+        let clean = text.trim();
+        if clean.is_empty() {
+            return false;
+        }
+        let Some(entry) = self.notif_queue.get_mut(self.active_notif_idx) else {
+            return false;
+        };
+        let line = ChatMessageLine {
+            text: clean.to_string(),
+            timestamp_unix_ms: now_ms,
+            is_outgoing: true,
+        };
+        push_chat_history_lines(&mut entry.history, &[line], false);
+        entry.last_pushed_ms = now_ms;
+        self.active_notification = Some(entry.item.clone());
+        self.chat_scroll_offset = 0;
+        self.notif_entered_ms = now_ms;
+        self.notif_compact_ms = now_ms;
+        self.notification_progress = 1.0;
+        self.last_interaction_ms = Some(now_ms);
+        self.current_surface = IslandSurface::NotifExpanded;
+        true
+    }
+
     fn activate_queued_notification(&mut self, idx: usize, now_ms: i64, spring: NotchSpring) {
         let Some(entry) = self.notif_queue.get(idx) else {
             return;
@@ -540,6 +683,7 @@ impl DynamicIslandStateMachine {
         self.active_hud = None;
         self.manual_panel_mode = 0;
         self.active_notif_idx = idx;
+        self.chat_scroll_offset = 0;
         self.active_notification = Some(entry.item.clone());
         self.notif_entered_ms = now_ms;
         self.notif_compact_ms = now_ms;
@@ -551,11 +695,11 @@ impl DynamicIslandStateMachine {
     /// Enqueue or merge an incoming notification without overwriting active unread chats.
     /// Returns `true` when accepted (new or merged), `false` when suppressed as a recent duplicate.
     pub fn push_notification(&mut self, item: NotificationItem, now_ms: i64) -> bool {
-        self.push_notification_inner(item, now_ms, false, 1)
+        self.push_notification_inner(item, now_ms, false, 1, Vec::new())
     }
 
     /// Explicit user replay (e.g., clicking a Tray History / Inbox item or Test button):
-    /// bypasses recent fingerprint dedupe, preserves conversation uniqueness & unread count,
+    /// bypasses recent fingerprint dedupe, preserves conversation uniqueness, full history & unread count,
     /// and brings the notification to focus immediately.
     pub fn reopen_notification(&mut self, item: NotificationItem, now_ms: i64) {
         if let Some(existing_idx) = self
@@ -563,6 +707,7 @@ impl DynamicIslandStateMachine {
             .iter()
             .position(|q| same_conversation(&q.item, &item))
         {
+            let incoming_hist = seed_chat_history(&item);
             let entry = &mut self.notif_queue[existing_idx];
             entry.item.id = item.id;
             entry.item.timestamp_unix_ms = item.timestamp_unix_ms;
@@ -570,6 +715,9 @@ impl DynamicIslandStateMachine {
                 entry.item.chat_id = item.chat_id;
             }
             entry.item.message = item.message;
+            if entry.history.is_empty() {
+                push_chat_history_lines(&mut entry.history, &incoming_hist, true);
+            }
             entry.last_pushed_ms = now_ms;
             if !self.has_pending_approval {
                 self.activate_queued_notification(existing_idx, now_ms, NotchSpring::Alert);
@@ -577,8 +725,9 @@ impl DynamicIslandStateMachine {
             return;
         }
 
-        // Preserve any accumulated unread_count if reopening from unread_inbox
+        // Preserve any accumulated unread_count & full chat history if reopening from unread_inbox
         let mut preserved_count = 1u32;
+        let mut preserved_hist = Vec::new();
         let mut item = item;
         if item.is_chat {
             if let Some(pos) = self
@@ -591,10 +740,11 @@ impl DynamicIslandStateMachine {
                     item.chat_id = old.item.chat_id;
                 }
                 preserved_count = old.unread_count.max(1);
+                preserved_hist = old.history;
             }
         }
 
-        let _ = self.push_notification_inner(item, now_ms, true, preserved_count);
+        let _ = self.push_notification_inner(item, now_ms, true, preserved_count, preserved_hist);
         if !self.has_pending_approval && !self.notif_queue.is_empty() {
             let idx = self.notif_queue.len() - 1;
             self.activate_queued_notification(idx, now_ms, NotchSpring::Alert);
@@ -607,6 +757,7 @@ impl DynamicIslandStateMachine {
         now_ms: i64,
         bypass_dedupe: bool,
         preserved_burst: u32,
+        preserved_history: Vec<ChatMessageLine>,
     ) -> bool {
         self.recent_notif_fingerprints
             .retain(|(_, _, _, _, ts)| (now_ms - *ts).abs() <= 5_000);
@@ -656,6 +807,7 @@ impl DynamicIslandStateMachine {
                 .position(|q| same_conversation(&q.item, &item))
             {
                 {
+                    let incoming_hist = seed_chat_history(&item);
                     let entry = &mut self.notif_queue[existing_idx];
                     entry.item.id = item.id;
                     entry.item.timestamp_unix_ms = item.timestamp_unix_ms;
@@ -663,6 +815,7 @@ impl DynamicIslandStateMachine {
                         entry.item.chat_id = item.chat_id;
                     }
                     entry.item.message = merge_chat_preview(&entry.item.message, &item.message);
+                    push_chat_history_lines(&mut entry.history, &incoming_hist, false);
                     entry.burst_count = entry.burst_count.saturating_add(1);
                     entry.last_pushed_ms = now_ms;
                 }
@@ -670,6 +823,8 @@ impl DynamicIslandStateMachine {
                     if existing_idx == self.active_notif_idx && self.active_notification.is_some() {
                         self.active_notification =
                             Some(self.notif_queue[existing_idx].item.clone());
+                        // Snap to newest message when a fresh message arrives in the active chat
+                        self.chat_scroll_offset = 0;
                         self.notif_entered_ms = now_ms;
                         self.notif_compact_ms = now_ms;
                         self.notification_progress = 1.0;
@@ -698,9 +853,11 @@ impl DynamicIslandStateMachine {
         }
 
         // If this conversation already has unread messages sitting in the persistent inbox,
-        // pull them forward and merge so the total unread count & preview stay continuous.
+        // pull them forward and merge so the total unread count & full history stay continuous.
         let mut initial_burst = preserved_burst.max(1);
         let mut item = item;
+        let mut hist = preserved_history;
+        let incoming_hist = seed_chat_history(&item);
         if !bypass_dedupe && item.is_chat {
             if let Some(pos) = self
                 .unread_inbox
@@ -712,8 +869,12 @@ impl DynamicIslandStateMachine {
                     item.chat_id = old.item.chat_id;
                 }
                 item.message = merge_chat_preview(&old.item.message, &item.message);
+                hist = old.history;
                 initial_burst = old.unread_count.saturating_add(1);
             }
+        }
+        if !bypass_dedupe || hist.is_empty() {
+            push_chat_history_lines(&mut hist, &incoming_hist, false);
         }
 
         // Distinct notification: append to queue so earlier chats are NEVER overwritten
@@ -721,11 +882,12 @@ impl DynamicIslandStateMachine {
             item,
             burst_count: initial_burst,
             last_pushed_ms: now_ms,
+            history: hist,
         });
         if self.notif_queue.len() > MAX_NOTIF_QUEUE {
             let evict_idx = if self.active_notif_idx == 0 { 1 } else { 0 };
             let evicted = self.notif_queue.remove(evict_idx);
-            self.archive_to_unread_inbox(evicted.item, evicted.burst_count);
+            self.archive_to_unread_inbox(evicted.item, evicted.burst_count, evicted.history);
             if evict_idx < self.active_notif_idx {
                 self.active_notif_idx = self.active_notif_idx.saturating_sub(1);
             }
@@ -781,7 +943,7 @@ impl DynamicIslandStateMachine {
             let remove_idx = self.active_notif_idx.min(self.notif_queue.len() - 1);
             let removed = self.notif_queue.remove(remove_idx);
             if archive_as_unread {
-                self.archive_to_unread_inbox(removed.item, removed.burst_count);
+                self.archive_to_unread_inbox(removed.item, removed.burst_count, removed.history);
             } else {
                 self.mark_conversation_read(&removed.item);
             }
@@ -939,7 +1101,13 @@ impl DynamicIslandStateMachine {
                     .map(|n| n.is_chat)
                     .unwrap_or(false);
                 if is_chat {
-                    IslandShape::new(440.0, 150.0, palette.card_radius, false)
+                    let msg_count = self.active_chat_history().len();
+                    let h = match msg_count {
+                        0 | 1 => 176.0,
+                        2 => 214.0,
+                        _ => 256.0,
+                    };
+                    IslandShape::new(440.0, h, palette.card_radius, false)
                 } else {
                     IslandShape::new(440.0, 96.0, palette.card_radius, false)
                 }

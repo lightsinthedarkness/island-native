@@ -6,7 +6,7 @@ use island_win::lock_draw::{
     draw_lock_screen_frame, LockScreenHitMap, LockScreenMode, LockScreenView,
 };
 use island_win::system::{get_local_date_ymd, get_primary_screen_info, to_wide};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 use windows::core::{Interface, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -48,6 +48,7 @@ pub struct LockScreenController {
     bg_decoded_rt: usize,
     surface: Option<LayeredSurface>,
     hits: LockScreenHitMap,
+    bg_path: Option<PathBuf>,
     bg_bytes: Option<Vec<u8>>,
     mode: LockScreenMode,
     user_name: String,
@@ -74,6 +75,7 @@ impl LockScreenController {
             shared: None,
             surface: None,
             hits: LockScreenHitMap::default(),
+            bg_path: None,
             bg_bytes: None,
             bg_bitmap: None,
             bg_decoded_rt: 0,
@@ -198,10 +200,9 @@ impl LockScreenController {
         }
         bg_candidates.push(themes_dir.join("retro-vintage-lockscreen.png"));
         bg_candidates.push(themes_dir.join("retro-vintage-wallpaper.png"));
-        self.bg_bytes = bg_candidates
-            .iter()
-            .find(|p| p.is_file())
-            .and_then(|p| std::fs::read(p).ok());
+        let found_bg = bg_candidates.into_iter().find(|p| p.is_file());
+        self.bg_bytes = found_bg.as_ref().and_then(|p| std::fs::read(p).ok());
+        self.bg_path = found_bg;
 
         self.hwnd = Some(hwnd);
         self.shared = Some(shared);
@@ -241,6 +242,7 @@ impl LockScreenController {
         self.bg_decoded_rt = 0;
         self.surface = None;
         self.bg_bytes = None;
+        self.bg_path = None;
         if let Some(hwnd) = self.hwnd.take() {
             unsafe {
                 if IsWindow(hwnd).as_bool() {
@@ -388,6 +390,7 @@ impl LockScreenController {
         let bg_bitmap_slot = &mut self.bg_bitmap;
         let bg_rt_slot = &mut self.bg_decoded_rt;
         let bg_bytes_slot = &mut self.bg_bytes;
+        let bg_path_ref = self.bg_path.as_deref();
         let _ = surface.render_and_present(
             hwnd,
             screen.left_px,
@@ -398,13 +401,14 @@ impl LockScreenController {
                 let rt_raw = rt.as_raw() as usize;
                 if *bg_rt_slot != rt_raw {
                     *bg_bitmap_slot = None;
-                    *bg_rt_slot = 0;
-                }
-                if bg_bitmap_slot.is_none() {
-                    if let Some(bytes) = bg_bytes_slot.take() {
+                    // Mark this RT as attempted so a missing/corrupt file never loops 30x/sec
+                    *bg_rt_slot = rt_raw;
+                    let owned_bytes = bg_bytes_slot
+                        .take()
+                        .or_else(|| bg_path_ref.and_then(|p| std::fs::read(p).ok()));
+                    if let Some(bytes) = owned_bytes {
                         if let Some(bmp) = ctx.decode_bitmap_once(rt, &bytes) {
                             *bg_bitmap_slot = Some(bmp);
-                            *bg_rt_slot = rt_raw;
                         }
                     }
                 }

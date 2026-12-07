@@ -7,10 +7,11 @@ use island_core::state_machine::{
     NotificationItem,
 };
 use island_core::{ClipboardEntry, HardwareSnapshot, MediaSnapshot, ShelfFileItem, TodoItem, WeatherSnapshot};
+use island_core::scene::LOFI4_SCENE;
 use island_win::bg_anim_draw::{
-    draw_aquarium_anim, draw_cat_sleep_anim, draw_desk_audio_deck_anim, draw_desk_cat_sleep_anim,
-    draw_desk_coffee_steam_anim, draw_desk_crt_leds_anim, draw_desk_sunbeam_dust_anim,
-    draw_oscilloscope_anim, draw_sleep_cat_crt_anim,
+    draw_aquarium_anim, draw_cat_sleep_anim, draw_lofi_blinds_and_clock_anim,
+    draw_lofi_cat_center_anim, draw_lofi_cat_right_anim, draw_lofi_keyboard_glow_anim,
+    draw_lofi_lamp_glow_anim, draw_oscilloscope_anim,
 };
 use island_win::d2d::D2dContext;
 use island_core::launcher_index::{search_launcher, IndexedApp};
@@ -913,6 +914,9 @@ pub fn run_all_surface_renders(out_dir: &Path) -> i32 {
         card_accent_hex: "#7CE8B5".into(),
         theme: CustomTheme::pixel_lab(),
         accent_hex: "#7CE8B5".into(),
+        pinned_paths: Vec::new(),
+        filter_query: String::new(),
+        search_active: false,
     };
     ok &= d2d
         .render_to_png(
@@ -945,6 +949,9 @@ pub fn run_all_surface_renders(out_dir: &Path) -> i32 {
         card_accent_hex: "#F5A97F".into(),
         theme: CustomTheme::pixel_lab(),
         accent_hex: "#7CE8B5".into(),
+        pinned_paths: Vec::new(),
+        filter_query: String::new(),
+        search_active: false,
     };
     ok &= d2d
         .render_to_png(
@@ -977,6 +984,9 @@ pub fn run_all_surface_renders(out_dir: &Path) -> i32 {
         card_accent_hex: "#7AD7F0".into(),
         theme: CustomTheme::pixel_lab(),
         accent_hex: "#7CE8B5".into(),
+        pinned_paths: Vec::new(),
+        filter_query: String::new(),
+        search_active: false,
     };
     ok &= d2d
         .render_to_png(
@@ -1091,7 +1101,7 @@ pub fn run_all_surface_renders(out_dir: &Path) -> i32 {
                         );
                     }
                 }
-                draw_sleep_cat_crt_anim(rt, ctx, 386.0, 418.0, 1.8, 0.45);
+                draw_lofi_cat_center_anim(rt, ctx, 307.0, 173.0, 1.8);
             },
         )
         .is_ok();
@@ -1100,14 +1110,17 @@ pub fn run_all_surface_renders(out_dir: &Path) -> i32 {
     //     + all 5 object-aligned realistic animations + chalkboard Atelier Canvas + CRT Notes + bookshelf Folders.
     {
         let (sw, sh) = (1536.0f32, 864.0f32);
-        let crt_x = (sw * 0.362).round();
-        let crt_y = (sh * 0.304).round();
+        let mon = LOFI4_SCENE.center_monitor;
+        let bl = LOFI4_SCENE.left_blinds_card;
+        let lap = LOFI4_SCENE.laptop_screen;
+        let crt_x = (sw * mon.x).round();
+        let crt_y = (sh * mon.y).round();
         let apps_x = crt_x;
-        let docs_x = crt_x + 182.0;
-        let folders_x = (sw - 236.0 - 20.0).max(24.0);
-        let folders_y = (sh * 0.028).round().max(22.0);
-        let widget_x = (sw * 0.097).round();
-        let widget_y = (sh * 0.174).round();
+        let docs_x = crt_x + ((sw * mon.w) * 0.5).round();
+        let folders_x = (sw * bl.x).round().max(8.0);
+        let folders_y = (sh * bl.y).round().max(18.0);
+        let widget_x = (sw * lap.x).round();
+        let widget_y = (sh * lap.y).round();
 
         let mut nv_apps = nv_vintage.clone();
         nv_apps.page_size = 6;
@@ -1197,20 +1210,25 @@ pub fn run_all_surface_renders(out_dir: &Path) -> i32 {
                             );
                         }
                     }
-                    with_offset(rt, sw * 0.000, sh * 0.000, &mut |rt| {
-                        draw_desk_sunbeam_dust_anim(rt, ctx, sw * 0.340, sh * 0.560, 1.8);
+                    let (bx, by, bw, bh) = LOFI4_SCENE.anim_blinds_clock.tuple();
+                    with_offset(rt, sw * bx, sh * by, &mut |rt| {
+                        draw_lofi_blinds_and_clock_anim(rt, ctx, sw * bw, sh * bh, 1.8);
                     });
-                    with_offset(rt, sw * 0.565, sh * 0.455, &mut |rt| {
-                        draw_desk_crt_leds_anim(rt, ctx, sw * 0.085, sh * 0.285, 1.8, 0.42);
+                    let (cx, cy, cw, ch) = LOFI4_SCENE.anim_cat_center.tuple();
+                    with_offset(rt, sw * cx, sh * cy, &mut |rt| {
+                        draw_lofi_cat_center_anim(rt, ctx, sw * cw, sh * ch, 1.8);
                     });
-                    with_offset(rt, sw * 0.665, sh * 0.260, &mut |rt| {
-                        draw_desk_audio_deck_anim(rt, ctx, sw * 0.190, sh * 0.310, 1.8, 0.48, &sample_fft);
+                    let (rx, ry, rw, rh) = LOFI4_SCENE.anim_cat_right.tuple();
+                    with_offset(rt, sw * rx, sh * ry, &mut |rt| {
+                        draw_lofi_cat_right_anim(rt, ctx, sw * rw, sh * rh, 1.8);
                     });
-                    with_offset(rt, sw * 0.655, sh * 0.515, &mut |rt| {
-                        draw_desk_coffee_steam_anim(rt, ctx, sw * 0.090, sh * 0.295, 1.8);
+                    let (lx, ly, lw, lh) = LOFI4_SCENE.anim_lamp_soot.tuple();
+                    with_offset(rt, sw * lx, sh * ly, &mut |rt| {
+                        draw_lofi_lamp_glow_anim(rt, ctx, sw * lw, sh * lh, 1.8);
                     });
-                    with_offset(rt, sw * 0.734, sh * 0.714, &mut |rt| {
-                        draw_desk_cat_sleep_anim(rt, ctx, sw * 0.200, sh * 0.210, 1.8);
+                    let (kx, ky, kw, kh) = LOFI4_SCENE.anim_keyboard.tuple();
+                    with_offset(rt, sw * kx, sh * ky, &mut |rt| {
+                        draw_lofi_keyboard_glow_anim(rt, ctx, sw * kw, sh * kh, 1.8, 0.48, &sample_fft);
                     });
                     with_offset(rt, widget_x, widget_y, &mut |rt| {
                         let _ = draw_desktop_widget_frame(rt, ctx, WIDGET_W_DIP as f32, WIDGET_H_DIP as f32, &wv_vintage);

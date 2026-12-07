@@ -1,4 +1,5 @@
 use island_core::motion::{Motion, SmoothValue};
+use island_core::scene::LOFI4_SCENE;
 use island_core::settings::AppSettings;
 use island_core::theme::CustomTheme;
 use island_core::{HardwareSnapshot, MediaSnapshot, WeatherSnapshot};
@@ -295,11 +296,12 @@ impl DesktopWidgetHost {
         }
         self.last_calendar_hash = sig;
 
-        // Aligned directly over the olive-sage tear-off calendar paper (`x: 60.8..71.4%, y: 9.0..24.8%`)
-        let cal_w = (screen_w as f32 * 0.106).round().clamp(124.0, 214.0) as u32;
-        let cal_h = (screen_h as f32 * 0.158).round().clamp(112.0, 184.0) as u32;
-        let cal_x_px = screen.left_px + (screen_w as f32 * 0.608 * scale).round() as i32;
-        let cal_y_px = screen.top_px + (screen_h as f32 * 0.090 * scale).round() as i32;
+        // Aligned directly over the olive-sage tear-off calendar paper via `LOFI4_SCENE`
+        let cal = LOFI4_SCENE.wall_calendar;
+        let cal_w = (screen_w as f32 * cal.w).round().clamp(124.0, 214.0) as u32;
+        let cal_h = (screen_h as f32 * cal.h).round().clamp(112.0, 184.0) as u32;
+        let cal_x_px = screen.left_px + (screen_w as f32 * cal.x * scale).round() as i32;
+        let cal_y_px = screen.top_px + (screen_h as f32 * cal.y * scale).round() as i32;
 
         if self.calendar_surface.is_none() {
             self.calendar_surface = LayeredSurface::new(d2d, cal_w, cal_h, scale).ok();
@@ -459,9 +461,10 @@ fn format_indonesian_date(year: i32, month: u32, day: u32) -> String {
 
 fn resolve_widget_size_dip(screen_w: i32, screen_h: i32, is_vintage: bool) -> (u32, u32) {
     if is_vintage {
-        // Fitted cleanly inside the dark angled laptop screen (`x: 56.6..70.3%, y: 54.4..68.8%`)
-        let w = (screen_w as f32 * 0.137).round().clamp(184.0, 276.0) as u32;
-        let h = (screen_h as f32 * 0.144).round().clamp(112.0, 168.0) as u32;
+        // Fitted cleanly inside the angled laptop screen via `LOFI4_SCENE`
+        let lap = LOFI4_SCENE.laptop_screen;
+        let w = (screen_w as f32 * lap.w).round().clamp(184.0, 276.0) as u32;
+        let h = (screen_h as f32 * lap.h).round().clamp(112.0, 168.0) as u32;
         (w, h)
     } else {
         (WIDGET_W_DIP, WIDGET_H_DIP)
@@ -475,10 +478,10 @@ fn resolve_widget_pos_dip(
     is_vintage: bool,
 ) -> (i32, i32) {
     let (dx, dy) = if is_vintage {
-        // Aligned directly inside the matte-black laptop screen (`x: 56.6..70.3%, y: 54.4..68.8%`)
+        let lap = LOFI4_SCENE.laptop_screen;
         (
-            (screen_w as f32 * 0.566).round() as i32,
-            (screen_h as f32 * 0.544).round() as i32,
+            (screen_w as f32 * lap.x).round() as i32,
+            (screen_h as f32 * lap.y).round() as i32,
         )
     } else {
         (36, 52)

@@ -9,6 +9,7 @@ use crate::d2d::{
 use crate::vector_icons::{draw_vector_icon, VectorIcon};
 use crate::widget_draw::draw_wall_calendar_frame;
 use island_core::geometry::RectF;
+use island_core::scene::LOFI4_SCENE;
 use island_core::{MediaSnapshot, WeatherSnapshot};
 use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Graphics::Direct2D::Common::{D2D_POINT_2F, D2D_RECT_F};
@@ -278,38 +279,44 @@ pub fn draw_lock_screen_frame(
         fill_rounded_rect(rt, RectF::new(0.0, 0.0, sw, sh), 0.0, color_rgba(24, 19, 15, 1.0));
     }
 
-    // 2. All 5 living ambient micro-animations aligned to the hand-inked Lo-Fi Green & Sunset Desk
-    with_offset(rt, 0.0, 0.0, |rt| {
-        draw_lofi_blinds_and_clock_anim(rt, ctx, sw * 0.220, sh * 0.520, v.phase_sec);
+    // 2. All 5 living ambient micro-animations aligned from single source of truth `LOFI4_SCENE`
+    let (bx, by, bw, bh) = LOFI4_SCENE.anim_blinds_clock.tuple();
+    with_offset(rt, sw * bx, sh * by, |rt| {
+        draw_lofi_blinds_and_clock_anim(rt, ctx, sw * bw, sh * bh, v.phase_sec);
     });
-    with_offset(rt, sw * 0.280, sh * 0.468, |rt| {
-        draw_lofi_cat_center_anim(rt, ctx, sw * 0.160, sh * 0.160, v.phase_sec);
+    let (cx, cy, cw, ch) = LOFI4_SCENE.anim_cat_center.tuple();
+    with_offset(rt, sw * cx, sh * cy, |rt| {
+        draw_lofi_cat_center_anim(rt, ctx, sw * cw, sh * ch, v.phase_sec);
     });
-    with_offset(rt, sw * 0.785, sh * 0.358, |rt| {
-        draw_lofi_cat_right_anim(rt, ctx, sw * 0.172, sh * 0.165, v.phase_sec);
+    let (rx, ry, rw, rh) = LOFI4_SCENE.anim_cat_right.tuple();
+    with_offset(rt, sw * rx, sh * ry, |rt| {
+        draw_lofi_cat_right_anim(rt, ctx, sw * rw, sh * rh, v.phase_sec);
     });
-    with_offset(rt, sw * 0.840, sh * 0.170, |rt| {
-        draw_lofi_lamp_glow_anim(rt, ctx, sw * 0.160, sh * 0.340, v.phase_sec);
+    let (lx, ly, lw, lh) = LOFI4_SCENE.anim_lamp_soot.tuple();
+    with_offset(rt, sw * lx, sh * ly, |rt| {
+        draw_lofi_lamp_glow_anim(rt, ctx, sw * lw, sh * lh, v.phase_sec);
     });
-    with_offset(rt, sw * 0.162, sh * 0.688, |rt| {
+    let (kx, ky, kw, kh) = LOFI4_SCENE.anim_keyboard.tuple();
+    with_offset(rt, sw * kx, sh * ky, |rt| {
         draw_lofi_keyboard_glow_anim(
             rt,
             ctx,
-            sw * 0.245,
-            sh * 0.112,
+            sw * kw,
+            sh * kh,
             v.phase_sec,
             v.audio_energy,
             &v.fft_bands,
         );
     });
 
-    // 2b. Live Hand-Inked Wall Tear-Off Calendar directly on the hanging calendar pad (`x: 60.8..71.4%, y: 9.0..24.8%`)
-    with_offset(rt, sw * 0.608, sh * 0.090, |rt| {
+    // 2b. Live Hand-Inked Wall Tear-Off Calendar directly on the hanging calendar pad
+    let cal = LOFI4_SCENE.wall_calendar;
+    with_offset(rt, sw * cal.x, sh * cal.y, |rt| {
         draw_wall_calendar_frame(
             rt,
             ctx,
-            sw * 0.106,
-            sh * 0.158,
+            sw * cal.w,
+            sh * cal.h,
             v.year,
             v.month,
             v.day,
@@ -318,8 +325,14 @@ pub fn draw_lock_screen_frame(
         );
     });
 
-    // 2c. Crisp dark-ink live clock directly on the bright warm-cream laptop screen (`x: 56.6..70.3%, y: 54.4..68.8%`)
-    let lap = RectF::new(sw * 0.568, sh * 0.556, sw * 0.701, sh * 0.680);
+    // 2c. Crisp dark-ink live clock directly on the bright warm-cream laptop screen
+    let lap_a = LOFI4_SCENE.laptop_screen;
+    let lap = RectF::new(
+        sw * (lap_a.x + 0.002),
+        sh * (lap_a.y + 0.012),
+        sw * (lap_a.right() - 0.002),
+        sh * (lap_a.bottom() - 0.008),
+    );
     ctx.draw_text(
         rt,
         &v.clock_text,
@@ -344,8 +357,9 @@ pub fn draw_lock_screen_frame(
         color_rgba(12, 16, 12, veil_a),
     );
 
-    // 4. Center Monitor Glass region (`x: 25.21..48.07%, y: 24.07..45.56%`) flush inside green bezel
-    let crt = RectF::new(sw * 0.2521, sh * 0.2407, sw * 0.4807, sh * 0.4556);
+    // 4. Center Monitor Glass region flush inside green bezel (`LOFI4_SCENE.center_monitor`)
+    let mon = LOFI4_SCENE.center_monitor;
+    let crt = RectF::new(sw * mon.x, sh * mon.y, sw * mon.right(), sh * mon.bottom());
     fill_rounded_rect(rt, crt, 0.0, color_rgba(12, 18, 14, 0.92 * rev));
     let crt_cx = crt.mid_x();
     let crt_w = crt.width().max(160.0);
