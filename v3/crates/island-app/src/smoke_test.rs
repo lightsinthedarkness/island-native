@@ -381,7 +381,11 @@ pub fn run_service_smoke_tests(report_path: &Path) -> i32 {
                     &lv,
                 );
             });
-            if lh.filter_tabs.len() != 5 || lh.quick_chips.len() != 4 || lh.result_rows.is_empty() {
+            if lh.filter_tabs.len() != 6
+                || lh.quick_chips.len() != 4
+                || lh.result_rows.is_empty()
+                || lh.refresh_index_btn.is_empty()
+            {
                 ui_ok = false;
                 ui_notes.push("atelier_lens_hitmap_missing");
             }

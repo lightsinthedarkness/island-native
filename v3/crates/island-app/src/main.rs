@@ -26,6 +26,7 @@ use snap_overlay::SnapPreviewOverlay;
 
 use island_core::bot::BotCompanionState;
 use island_core::command_palette::{evaluate_commands, CommandKind, DockAppItem as CmdDockApp};
+use island_core::file_index::{FrecencyKind, FrecencyStore};
 use island_core::geometry::{
     compute_notch_top_y, effective_auto_tuck_pill, is_point_inside_island,
     should_auto_tuck_on_cursor_away, should_wake_from_top_edge,
@@ -40,6 +41,7 @@ use island_core::tiling::TileLayout;
 use island_win::d2d::{D2dContext, LayeredSurface};
 use island_win::notch_draw::{draw_notch_frame, NotchHitMap, NotchViewState};
 use island_win::services::agent_pipe::AgentDecision;
+use island_win::services::file_index_svc::{reveal_path_in_file_manager, FileIndexHandle};
 use island_win::services::http::url_encode;
 use island_win::services::launcher::{
     enumerate_visible_windows, focus_hwnd, focus_or_launch_notification_app, launch_app,
@@ -192,6 +194,11 @@ struct AppState {
     wallpaper_watcher: WallpaperAccentWatcher,
     themes: Vec<CustomTheme>,
     launcher_apps_cache: Vec<IndexedApp>,
+    file_index: FileIndexHandle,
+    frecency: FrecencyStore,
+    frecency_save_gen: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    frecency_save_lock: std::sync::Arc<std::sync::Mutex<()>>,
+    last_file_index_ms: i64,
     last_wallpaper_check_ms: i64,
     last_tiling_tick_ms: i64,
     keep_awake_active: bool,
@@ -993,7 +1000,7 @@ impl AppState {
             self.sm.open_panel(0, now_ms);
             self.sync_target_shape();
             self.render_now();
-            self.open_atelier_lens_with_filter(2);
+            self.open_atelier_lens_with_filter(3);
             return;
         }
         if !self.hits.ctrl_clean_temp_btn.is_empty()
@@ -1757,6 +1764,17 @@ impl AppState {
                 self.last_wallpaper_check_ms = now_ms;
                 self.sync_wallpaper_accent(false);
             }
+            // Lazy whole-drive non-admin compact file index: initial build 4s after startup, refresh every 15m
+            if !self.benchmark_mode {
+                let elapsed_boot = self.start_instant.elapsed().as_secs();
+                let due_initial = self.last_file_index_ms == 0 && elapsed_boot >= 4;
+                let due_refresh = self.last_file_index_ms > 0
+                    && now_ms - self.last_file_index_ms >= 15 * 60 * 1000;
+                if due_initial || due_refresh {
+                    self.last_file_index_ms = now_ms;
+                    self.file_index.trigger_rebuild();
+                }
+            }
         }
 
         // State machine tick
@@ -2185,9 +2203,38 @@ impl AppState {
         self.open_atelier_lens_with_filter(0);
     }
 
+    fn record_frecency_visit(&mut self, key: &str, label: &str, kind: FrecencyKind) {
+        let now_sec = (now_unix_ms().max(0) / 1000) as u64;
+        self.frecency.record_visit(key, label, kind, now_sec);
+        let gen = self
+            .frecency_save_gen
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        let save_gen = std::sync::Arc::clone(&self.frecency_save_gen);
+        let save_lock = std::sync::Arc::clone(&self.frecency_save_lock);
+        let path = self.data_dir.join("v3-frecency.json");
+        let snapshot = self.frecency.clone();
+        let _ = std::thread::Builder::new()
+            .name("island-frecency-save".into())
+            .spawn(move || {
+                let _guard = save_lock.lock();
+                if save_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
+                    return;
+                }
+                let _ = snapshot.save_to(&path);
+            });
+    }
+
     fn open_atelier_lens_with_filter(&mut self, initial_filter: usize) {
         if self.launcher_apps_cache.is_empty() {
             self.launcher_apps_cache = scan_start_menu_apps();
+        }
+        if !self.benchmark_mode
+            && self.file_index.indexed_count() == 0
+            && !self.file_index.is_building()
+        {
+            self.last_file_index_ms = now_unix_ms();
+            self.file_index.trigger_rebuild();
         }
         let fg = unsafe {
             windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as isize
@@ -2216,6 +2263,8 @@ impl AppState {
             self.launcher_apps_cache.clone(),
             remotes,
             windows_live,
+            self.file_index.clone(),
+            self.frecency.clone(),
             initial_filter,
             self.settings.tiling_enabled,
             self.settings.tiling_layout,
@@ -2570,10 +2619,62 @@ impl AppState {
             if let Some(a) = act {
                 play_click(self.settings.sfx_enabled);
                 match a {
+                    LauncherAction::OpenFile { path, is_dir } => {
+                        let lbl = std::path::Path::new(&path)
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path.clone());
+                        let kind = if is_dir {
+                            FrecencyKind::Folder
+                        } else {
+                            FrecencyKind::File
+                        };
+                        self.record_frecency_visit(&path, &lbl, kind);
+                        if is_dir {
+                            reveal_path_in_file_manager(&path, true);
+                        } else {
+                            launch_app(&path);
+                        }
+                    }
+                    LauncherAction::RevealFile { path, is_dir } => {
+                        let lbl = std::path::Path::new(&path)
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path.clone());
+                        let kind = if is_dir {
+                            FrecencyKind::Folder
+                        } else {
+                            FrecencyKind::File
+                        };
+                        self.record_frecency_visit(&path, &lbl, kind);
+                        reveal_path_in_file_manager(&path, is_dir);
+                    }
+                    LauncherAction::ShareFileQr(path) => {
+                        let lbl = std::path::Path::new(&path)
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path.clone());
+                        self.record_frecency_visit(&path, &lbl, FrecencyKind::File);
+                        self.send_svc(ServiceCommand::AddShelfFiles(vec![path.clone()]));
+                        self.send_svc(ServiceCommand::StartQrShare(path));
+                        self.view.shelf_show_clipboard = false;
+                        self.open_panel_with_side_effects(4, now_unix_ms());
+                        self.sync_target_shape();
+                        self.render_now();
+                    }
                     LauncherAction::FocusWindow(h) => {
                         focus_hwnd(HWND(h as *mut std::ffi::c_void));
                     }
                     LauncherAction::LaunchRemote { kind, target } => {
+                        let prefix = match kind {
+                            island_core::launcher_index::RemoteKind::Rdp => "rdp:",
+                            island_core::launcher_index::RemoteKind::Ssh => "ssh:",
+                        };
+                        self.record_frecency_visit(
+                            &format!("{}{}", prefix, target),
+                            &target,
+                            FrecencyKind::Remote,
+                        );
                         if !launch_remote_target(kind, &target) {
                             self.push_quick_toast(
                                 "Gagal Membuka Remote",
@@ -2582,6 +2683,11 @@ impl AppState {
                         }
                     }
                     LauncherAction::LaunchPath(p) => {
+                        let lbl = std::path::Path::new(&p)
+                            .file_stem()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| p.clone());
+                        self.record_frecency_visit(&p, &lbl, FrecencyKind::App);
                         launch_app(&p);
                     }
                     LauncherAction::CopyText(t) => {
@@ -3731,6 +3837,10 @@ fn main() {
     };
 
     let themes = CustomTheme::load_all_from_dir(&data_dir.join("themes"));
+    let frecency = FrecencyStore::load_from(
+        &data_dir.join("v3-frecency.json"),
+        (now_unix_ms().max(0) / 1000) as u64,
+    );
     let mut state = Box::new(AppState {
         hwnd: HWND::default(),
         benchmark_mode,
@@ -3764,6 +3874,11 @@ fn main() {
         wallpaper_watcher: WallpaperAccentWatcher::default(),
         themes,
         launcher_apps_cache: Vec::new(),
+        file_index: FileIndexHandle::default(),
+        frecency,
+        frecency_save_gen: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        frecency_save_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+        last_file_index_ms: 0,
         last_wallpaper_check_ms: 0,
         last_tiling_tick_ms: 0,
         keep_awake_active: false,

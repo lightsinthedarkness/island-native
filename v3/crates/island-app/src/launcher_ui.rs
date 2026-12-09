@@ -1,5 +1,6 @@
+use island_core::file_index::{is_file_search_syntax, FrecencyStore};
 use island_core::launcher_index::{
-    search_launcher_v4, IndexedApp, IndexedRemote, IndexedWindow, LauncherCategory, LauncherEntry,
+    search_launcher_v5, IndexedApp, IndexedRemote, IndexedWindow, LauncherCategory, LauncherEntry,
     RemoteKind,
 };
 use island_core::theme::CustomTheme;
@@ -8,9 +9,14 @@ use island_win::d2d::{D2dContext, LayeredSurface};
 use island_win::launcher_draw::{
     draw_launcher_frame, LauncherHitMap, LauncherViewState, LAUNCHER_H_DIP, LAUNCHER_W_DIP,
 };
+use island_win::services::file_index_svc::{
+    build_file_quick_preview, FileIndexHandle, FileQuickPreview,
+};
 use island_win::system::{
     get_primary_screen_info, get_window_dpi_scale, now_unix_ms, read_clipboard_text, to_wide,
+    write_clipboard_text,
 };
+use std::sync::mpsc;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -28,6 +34,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 #[derive(Debug, Clone)]
 pub enum LauncherAction {
+    OpenFile { path: String, is_dir: bool },
+    RevealFile { path: String, is_dir: bool },
+    ShareFileQr(String),
     FocusWindow(isize),
     LaunchRemote { kind: RemoteKind, target: String },
     LaunchPath(String),
@@ -66,6 +75,13 @@ pub struct LauncherWindowHost {
     apps: Vec<IndexedApp>,
     remotes: Vec<IndexedRemote>,
     windows: Vec<IndexedWindow>,
+    file_index: FileIndexHandle,
+    frecency: FrecencyStore,
+    last_indexed_count: usize,
+    last_build_gen: u64,
+    preview_gen: u64,
+    preview_requested_path: String,
+    pending_preview: Option<(u64, mpsc::Receiver<FileQuickPreview>)>,
     view: LauncherViewState,
     hits: LauncherHitMap,
     win_x_px: i32,
@@ -75,11 +91,14 @@ pub struct LauncherWindowHost {
 }
 
 impl LauncherWindowHost {
+    #[allow(clippy::too_many_arguments)]
     pub fn open(
         d2d: &D2dContext,
         apps: Vec<IndexedApp>,
         remotes: Vec<IndexedRemote>,
         windows: Vec<IndexedWindow>,
+        file_index: FileIndexHandle,
+        frecency: FrecencyStore,
         initial_filter: usize,
         tiling_enabled: bool,
         tiling_layout: TileLayout,
@@ -135,8 +154,8 @@ impl LauncherWindowHost {
         };
 
         let now = now_unix_ms();
-        let filter_idx = initial_filter.min(4);
-        let mut view = LauncherViewState {
+        let filter_idx = initial_filter.min(5);
+        let view = LauncherViewState {
             filter_idx,
             now_ms: now,
             tiling_enabled,
@@ -145,8 +164,8 @@ impl LauncherWindowHost {
             accent_hex,
             ..Default::default()
         };
-        view.input.focus(now);
-        view.results = search_launcher_v4("", &apps, &remotes, &windows, filter_idx);
+        let last_indexed_count = file_index.indexed_count();
+        let last_build_gen = file_index.build_gen();
 
         let mut host = Self {
             hwnd,
@@ -155,6 +174,13 @@ impl LauncherWindowHost {
             apps,
             remotes,
             windows,
+            file_index,
+            frecency,
+            last_indexed_count,
+            last_build_gen,
+            preview_gen: 0,
+            preview_requested_path: String::new(),
+            pending_preview: None,
             view,
             hits: LauncherHitMap::default(),
             win_x_px,
@@ -162,6 +188,8 @@ impl LauncherWindowHost {
             dpi_scale: scale,
             last_caret_flip: now,
         };
+        host.view.input.focus(now);
+        host.refresh_results();
         host.repaint(d2d);
         unsafe {
             let _ = ShowWindow(host.hwnd, SW_SHOW);
@@ -184,32 +212,99 @@ impl LauncherWindowHost {
             self.last_caret_flip = now;
             dirty = true;
         }
+        // Poll async background file quick preview without stalling UI thread
+        if let Some((gen, rx)) = self.pending_preview.as_ref() {
+            match rx.try_recv() {
+                Ok(prev) => {
+                    if *gen == self.preview_gen {
+                        self.view.file_preview = Some(prev);
+                        dirty = true;
+                    }
+                    self.pending_preview = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.pending_preview = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        // Auto-refresh results once a background whole-drive index finishes while Lens is open
+        let cur_indexed = self.file_index.indexed_count();
+        let cur_gen = self.file_index.build_gen();
+        if cur_indexed != self.last_indexed_count || cur_gen != self.last_build_gen {
+            self.last_indexed_count = cur_indexed;
+            self.last_build_gen = cur_gen;
+            self.refresh_results();
+            dirty = true;
+        }
 
         if let Some((x, y)) = self.shared.pending_click.take() {
             if !self.hits.panel_rect.contains(x, y) {
                 return (None, true);
             }
             let mut handled = false;
-            for &(tab, r) in &self.hits.filter_tabs {
-                if r.contains(x, y) {
-                    self.view.filter_idx = tab;
-                    self.refresh_results();
-                    dirty = true;
-                    handled = true;
-                    break;
+            if !self.hits.refresh_index_btn.is_empty() && self.hits.refresh_index_btn.contains(x, y)
+            {
+                self.file_index.trigger_rebuild();
+                self.view.file_status_badge = "Mengindeks drive…".into();
+                dirty = true;
+                handled = true;
+            }
+            if !handled {
+                for &(tab, r) in &self.hits.filter_tabs {
+                    if r.contains(x, y) {
+                        self.view.filter_idx = tab;
+                        self.refresh_results();
+                        dirty = true;
+                        handled = true;
+                        break;
+                    }
                 }
             }
             if !handled {
                 for (act_key, r) in &self.hits.quick_chips {
                     if r.contains(x, y) {
-                        if act_key == "tab:remote" {
-                            self.view.filter_idx = 2;
-                            self.refresh_results();
-                            dirty = true;
-                        } else if act_key == "tab:windows" {
+                        if act_key == "tab:files" {
                             self.view.filter_idx = 1;
                             self.refresh_results();
                             dirty = true;
+                        } else if act_key == "tab:remote" {
+                            self.view.filter_idx = 3;
+                            self.refresh_results();
+                            dirty = true;
+                        } else if act_key == "tab:windows" {
+                            self.view.filter_idx = 2;
+                            self.refresh_results();
+                            dirty = true;
+                        } else if act_key == "file:open" {
+                            action = self.selected_file_action(FileChipOp::Open);
+                            close = action.is_some();
+                        } else if act_key == "file:reveal" {
+                            action = self.selected_file_action(FileChipOp::Reveal);
+                            close = action.is_some();
+                        } else if act_key == "file:qr" {
+                            action = self.selected_file_action(FileChipOp::Qr);
+                            close = action.is_some();
+                        } else if act_key == "file:in_dir" {
+                            if let Some(entry) = self.view.results.get(self.view.selected) {
+                                let scope = entry.title.trim();
+                                let q_str = if scope.contains(' ') {
+                                    format!("in:\"{}\" ", scope)
+                                } else if !scope.is_empty() {
+                                    format!("in:{} ", scope)
+                                } else {
+                                    String::new()
+                                };
+                                if !q_str.is_empty() {
+                                    self.view.input.set_text(&q_str, now);
+                                    self.view.filter_idx = 1;
+                                    self.refresh_results();
+                                    dirty = true;
+                                }
+                            }
+                        } else if act_key == "file:copy_path" {
+                            action = self.selected_file_action(FileChipOp::CopyPath);
+                            close = action.is_some();
                         } else {
                             action = map_builtin_payload(act_key);
                             close = true;
@@ -232,19 +327,21 @@ impl LauncherWindowHost {
 
         let keys: Vec<u16> = self.shared.pending_keys.drain(..).collect();
         let ctrl = unsafe { (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 };
+        let mut query_changed = false;
         for vk in keys {
             if vk == VK_ESCAPE.0 {
                 return (None, true);
             }
             if vk == VK_TAB.0 {
-                self.view.filter_idx = (self.view.filter_idx + 1) % 5;
-                self.refresh_results();
+                self.view.filter_idx = (self.view.filter_idx + 1) % 6;
+                query_changed = true;
                 dirty = true;
                 continue;
             }
             if vk == VK_UP.0 {
                 if self.view.selected > 0 {
                     self.view.selected -= 1;
+                    self.sync_selected_preview();
                     dirty = true;
                 }
                 continue;
@@ -252,11 +349,17 @@ impl LauncherWindowHost {
             if vk == VK_DOWN.0 {
                 if self.view.selected + 1 < self.view.results.len() {
                     self.view.selected += 1;
+                    self.sync_selected_preview();
                     dirty = true;
                 }
                 continue;
             }
             if vk == VK_RETURN.0 {
+                if ctrl {
+                    if let Some(act) = self.selected_file_action(FileChipOp::Reveal) {
+                        return (Some(act), true);
+                    }
+                }
                 action = self
                     .view
                     .results
@@ -264,9 +367,38 @@ impl LauncherWindowHost {
                     .and_then(entry_to_action);
                 return (action, true);
             }
+            if ctrl && vk == 0x51 {
+                // Ctrl+Q: send selected file straight to Notch Shelf + AirDrop QR
+                if let Some(act) = self.selected_file_action(FileChipOp::Qr) {
+                    return (Some(act), true);
+                }
+            }
+            if ctrl && vk == 0x43 {
+                if self.view.input.select_all {
+                    let _ = write_clipboard_text(&self.view.input.text);
+                    continue;
+                }
+                // Ctrl+C (when query isn't selected): copy selected file/folder full path
+                if let Some(act) = self.selected_file_action(FileChipOp::CopyPath) {
+                    return (Some(act), true);
+                }
+            }
+            if ctrl && vk == 0x52 {
+                // Ctrl+R: rebuild whole-drive file index
+                self.file_index.trigger_rebuild();
+                self.view.file_status_badge = "Mengindeks drive…".into();
+                dirty = true;
+                continue;
+            }
             match vk {
-                x if x == VK_BACK.0 => self.view.input.backspace(now),
-                x if x == VK_DELETE.0 => self.view.input.delete(now),
+                x if x == VK_BACK.0 => {
+                    self.view.input.backspace(now);
+                    query_changed = true;
+                }
+                x if x == VK_DELETE.0 => {
+                    self.view.input.delete(now);
+                    query_changed = true;
+                }
                 x if x == VK_LEFT.0 => self.view.input.move_left(now),
                 x if x == VK_RIGHT.0 => self.view.input.move_right(now),
                 x if x == VK_HOME.0 => self.view.input.move_home(now),
@@ -275,19 +407,26 @@ impl LauncherWindowHost {
                 0x56 if ctrl => {
                     if let Some(s) = read_clipboard_text() {
                         self.view.input.insert_str(&s, now);
+                        query_changed = true;
                     }
                 }
                 _ => continue,
             }
-            self.refresh_results();
             dirty = true;
         }
 
         let chars: Vec<char> = self.shared.pending_chars.drain(..).collect();
         for ch in chars {
+            if ch.is_control() {
+                continue;
+            }
             self.view.input.insert_char(ch, now);
-            self.refresh_results();
+            query_changed = true;
             dirty = true;
+        }
+
+        if query_changed {
+            self.refresh_results();
         }
 
         if dirty && !close {
@@ -296,18 +435,140 @@ impl LauncherWindowHost {
         (action, close)
     }
 
+    fn selected_file_action(&self, op: FileChipOp) -> Option<LauncherAction> {
+        let entry = self.view.results.get(self.view.selected)?;
+        let is_dir = match entry.category {
+            LauncherCategory::File => false,
+            LauncherCategory::Folder => true,
+            _ => return None,
+        };
+        match op {
+            FileChipOp::Open => Some(LauncherAction::OpenFile {
+                path: entry.payload.clone(),
+                is_dir,
+            }),
+            FileChipOp::Reveal => Some(LauncherAction::RevealFile {
+                path: entry.payload.clone(),
+                is_dir,
+            }),
+            FileChipOp::Qr => {
+                if is_dir {
+                    None
+                } else {
+                    Some(LauncherAction::ShareFileQr(entry.payload.clone()))
+                }
+            }
+            FileChipOp::CopyPath => Some(LauncherAction::CopyText(entry.payload.clone())),
+        }
+    }
+
+    fn sync_selected_preview(&mut self) {
+        let Some(entry) = self.view.results.get(self.view.selected) else {
+            self.view.file_preview = None;
+            self.preview_requested_path.clear();
+            self.pending_preview = None;
+            self.preview_gen = self.preview_gen.wrapping_add(1);
+            return;
+        };
+        let is_dir = match entry.category {
+            LauncherCategory::File => false,
+            LauncherCategory::Folder => true,
+            _ => {
+                self.view.file_preview = None;
+                self.preview_requested_path.clear();
+                self.pending_preview = None;
+                self.preview_gen = self.preview_gen.wrapping_add(1);
+                return;
+            }
+        };
+        if self
+            .preview_requested_path
+            .eq_ignore_ascii_case(&entry.payload)
+        {
+            return;
+        }
+        self.preview_gen = self.preview_gen.wrapping_add(1);
+        let gen = self.preview_gen;
+        let path = entry.payload.clone();
+        self.preview_requested_path = path.clone();
+
+        let parent_dir = std::path::Path::new(&path)
+            .parent()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.view.file_preview = Some(FileQuickPreview {
+            path: path.clone(),
+            is_dir,
+            meta_line: if is_dir {
+                "Folder".into()
+            } else {
+                "File".into()
+            },
+            parent_dir,
+            lines: vec!["Memuat pratinjau…".into()],
+            image_bytes: None,
+            image_dims: None,
+        });
+
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.pending_preview = Some((gen, rx));
+        let _ = std::thread::Builder::new()
+            .name("island-file-preview".into())
+            .spawn(move || {
+                let prev = build_file_quick_preview(&path, is_dir);
+                let _ = tx.send(prev);
+            });
+    }
+
     fn refresh_results(&mut self) {
-        self.view.results = search_launcher_v4(
-            &self.view.input.text,
+        let q = self.view.input.text.clone();
+        let q_trim = q.trim();
+        let now_sec = (now_unix_ms().max(0) / 1000) as u64;
+        let non_file_prefix =
+            q_trim.starts_with('+') || q_trim.starts_with('>') || q_trim.starts_with('@');
+        let explicit_file =
+            self.view.filter_idx == 1 || (!non_file_prefix && is_file_search_syntax(&q));
+        let should_search_files = explicit_file
+            || (self.view.filter_idx == 0 && !non_file_prefix && q_trim.chars().count() >= 2);
+
+        let (file_hits, engine, lat_ms) = if should_search_files && !q_trim.is_empty() {
+            let limit = if explicit_file { 12 } else { 5 };
+            self.file_index
+                .search(&q, now_sec, Some(&self.frecency), limit)
+        } else {
+            (Vec::new(), "Indeks Lokal", 0.0)
+        };
+
+        let count = self.file_index.indexed_count();
+        self.view.file_status_badge = if self.file_index.is_building() && count == 0 {
+            "Mengindeks drive…".into()
+        } else if self.file_index.is_building() {
+            "Mengindeks ulang…".into()
+        } else if engine == "Arke IPC" && !file_hits.is_empty() {
+            format!("Arke IPC · {:.1} ms", lat_ms)
+        } else if should_search_files && !q_trim.is_empty() && count > 0 {
+            format!("{} file · {:.1} ms", format_compact_count(count), lat_ms)
+        } else if count > 0 {
+            format!("{} file siap", format_compact_count(count))
+        } else {
+            String::new()
+        };
+
+        self.view.results = search_launcher_v5(
+            &q,
             &self.apps,
             &self.remotes,
             &self.windows,
+            &file_hits,
+            Some(&self.frecency),
+            now_sec,
             self.view.filter_idx,
         );
         self.view.selected = self
             .view
             .selected
             .min(self.view.results.len().saturating_sub(1));
+        self.sync_selected_preview();
     }
 
     fn repaint(&mut self, d2d: &D2dContext) {
@@ -350,8 +611,34 @@ impl Drop for LauncherWindowHost {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+enum FileChipOp {
+    Open,
+    Reveal,
+    Qr,
+    CopyPath,
+}
+
+fn format_compact_count(n: usize) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{:.1}K", n as f64 / 1_000.0)
+    } else {
+        n.to_string()
+    }
+}
+
 fn entry_to_action(entry: &LauncherEntry) -> Option<LauncherAction> {
     match entry.category {
+        LauncherCategory::File => Some(LauncherAction::OpenFile {
+            path: entry.payload.clone(),
+            is_dir: false,
+        }),
+        LauncherCategory::Folder => Some(LauncherAction::OpenFile {
+            path: entry.payload.clone(),
+            is_dir: true,
+        }),
         LauncherCategory::Window => entry
             .payload
             .parse::<isize>()
@@ -422,6 +709,9 @@ unsafe extern "system" fn launcher_wnd_proc(
         if !cs.is_null() {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, (*cs).lpCreateParams as isize);
         }
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    if !matches!(msg, WM_ACTIVATE | WM_LBUTTONDOWN | WM_KEYDOWN | WM_CHAR) {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut LauncherShared;

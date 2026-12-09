@@ -1,7 +1,12 @@
 use crate::command_palette::try_evaluate_math;
+use crate::file_index::{
+    format_file_size, format_relative_mtime, is_file_search_syntax, FileSearchHit, FrecencyStore,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LauncherCategory {
+    File,
+    Folder,
     Window,
     Remote,
     Note,
@@ -16,6 +21,8 @@ pub enum LauncherCategory {
 impl LauncherCategory {
     pub fn label(&self) -> &'static str {
         match self {
+            Self::File => "File",
+            Self::Folder => "Folder",
             Self::Window => "Jendela Aktif",
             Self::Remote => "Remote RDP/SSH",
             Self::Note => "Obsidian Note",
@@ -202,14 +209,38 @@ pub fn search_launcher(
     search_launcher_v4(query, apps, &[], &[], mapped)
 }
 
-/// Evaluate Atelier Lens v4 search query across Running Windows, Remote RDP/SSH, installed apps,
-/// Tiling WM & System commands, Math, Shell (`>`), and Web search.
-/// Filter indices: `0 = Semua`, `1 = Jendela`, `2 = Remote`, `3 = Aplikasi`, `4 = Sistem`.
+/// Backward-compatible wrapper around `search_launcher_v5`.
+/// Legacy filter indices: `0 = Semua`, `1 = Jendela`, `2 = Remote`, `3 = Aplikasi`, `4 = Sistem`.
 pub fn search_launcher_v4(
     query: &str,
     apps: &[IndexedApp],
     remotes: &[IndexedRemote],
     windows: &[IndexedWindow],
+    filter_idx: usize,
+) -> Vec<LauncherEntry> {
+    let v5_filter = match filter_idx {
+        0 => 0,
+        1 => 2,
+        2 => 3,
+        3 => 4,
+        _ => 5,
+    };
+    search_launcher_v5(query, apps, remotes, windows, &[], None, 0, v5_filter)
+}
+
+/// Evaluate Atelier Lens v5 search query across Whole-Drive Files, Running Windows, Remote RDP/SSH,
+/// installed apps, Tiling WM & System commands, Math, Shell (`>`), Obsidian (`+`), and Web search,
+/// boosted by exponential-decay Frecency ranking.
+/// Filter indices: `0 = Semua`, `1 = File`, `2 = Jendela`, `3 = Remote`, `4 = Aplikasi`, `5 = Sistem`.
+#[allow(clippy::too_many_arguments)]
+pub fn search_launcher_v5(
+    query: &str,
+    apps: &[IndexedApp],
+    remotes: &[IndexedRemote],
+    windows: &[IndexedWindow],
+    file_hits: &[FileSearchHit],
+    frecency: Option<&FrecencyStore>,
+    now_unix_sec: u64,
     filter_idx: usize,
 ) -> Vec<LauncherEntry> {
     let q = query.trim();
@@ -252,9 +283,11 @@ pub fn search_launcher_v4(
         return out;
     }
 
-    // Explicit window-switcher prefix: `@ excel` or `@ mstsc`
+    // Explicit window-switcher prefix (`@ excel`) or file-search syntax (`f report` / `ext:pdf`)
     let (effective_filter, effective_q_low) = if let Some(win_q) = q.strip_prefix('@') {
-        (1usize, win_q.trim().to_ascii_lowercase())
+        (2usize, win_q.trim().to_ascii_lowercase())
+    } else if is_file_search_syntax(q) {
+        (1usize, q_low)
     } else {
         (filter_idx, q_low)
     };
@@ -391,16 +424,88 @@ pub fn search_launcher_v4(
         ),
     ];
 
-    let allow_windows = effective_filter == 0 || effective_filter == 1;
-    let allow_remotes = effective_filter == 0 || effective_filter == 2;
-    let allow_apps = effective_filter == 0 || effective_filter == 3;
-    let allow_system = effective_filter == 0 || effective_filter == 4;
+    let allow_files = effective_filter == 0 || effective_filter == 1;
+    let allow_windows = effective_filter == 0 || effective_filter == 2;
+    let allow_remotes = effective_filter == 0 || effective_filter == 3;
+    let allow_apps = effective_filter == 0 || effective_filter == 4;
+    let allow_system = effective_filter == 0 || effective_filter == 5;
+
+    if allow_files {
+        if !file_hits.is_empty() {
+            let cap = if effective_filter == 1 { 12 } else { 5 };
+            for hit in file_hits.iter().take(cap) {
+                let mut meta_parts = Vec::with_capacity(3);
+                if hit.is_dir {
+                    meta_parts.push("Folder".to_string());
+                } else {
+                    meta_parts.push(format_file_size(hit.size_bytes));
+                }
+                let rel = format_relative_mtime(hit.mtime_unix_sec, now_unix_sec);
+                if !rel.is_empty() {
+                    meta_parts.push(rel);
+                }
+                if !hit.parent_dir.is_empty() {
+                    meta_parts.push(hit.parent_dir.clone());
+                }
+                out.push(LauncherEntry {
+                    title: hit.name.clone(),
+                    subtitle: meta_parts.join(" · "),
+                    category: if hit.is_dir {
+                        LauncherCategory::Folder
+                    } else {
+                        LauncherCategory::File
+                    },
+                    payload: hit.full_path.clone(),
+                    icon_png: None,
+                    score: if effective_filter == 1 {
+                        hit.score + 40
+                    } else {
+                        hit.score
+                    },
+                });
+            }
+        } else if effective_filter == 1 && effective_q_low.is_empty() {
+            if let Some(frec) = frecency {
+                for (rank, entry) in frec.top_recent_paths(now_unix_sec, 10).into_iter().enumerate()
+                {
+                    let parent = std::path::Path::new(&entry.key)
+                        .parent()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    let rel = format_relative_mtime(entry.last_unix_sec, now_unix_sec);
+                    let sub = if !rel.is_empty() && !parent.is_empty() {
+                        format!("Sering dibuka · {} · {}", rel, parent)
+                    } else if !parent.is_empty() {
+                        format!("Sering dibuka · {}", parent)
+                    } else {
+                        "Sering dibuka".into()
+                    };
+                    out.push(LauncherEntry {
+                        title: if entry.label.trim().is_empty() {
+                            entry.key.clone()
+                        } else {
+                            entry.label
+                        },
+                        subtitle: sub,
+                        category: if entry.is_dir {
+                            LauncherCategory::Folder
+                        } else {
+                            LauncherCategory::File
+                        },
+                        payload: entry.key,
+                        icon_png: None,
+                        score: 260 - (rank as i32) * 8,
+                    });
+                }
+            }
+        }
+    }
 
     if allow_windows {
         for w in windows {
             let score_opt = if effective_q_low.is_empty() {
                 // Prioritize non-foreground active windows (so user can switch with 1 keypress)
-                Some(if effective_filter == 1 {
+                Some(if effective_filter == 2 {
                     if w.is_foreground { 140 } else { 220 }
                 } else if w.is_foreground {
                     25
@@ -451,7 +556,7 @@ pub fn search_launcher_v4(
                 continue;
             }
             let score_opt = if rem_q.is_empty() {
-                if effective_filter == 2 || wants_rdp || wants_ssh {
+                if effective_filter == 3 || wants_rdp || wants_ssh {
                     Some(210)
                 } else {
                     Some(18)
@@ -466,13 +571,17 @@ pub fn search_launcher_v4(
                     RemoteKind::Rdp => "rdp:",
                     RemoteKind::Ssh => "ssh:",
                 };
+                let payload = format!("{}{}", prefix, r.target);
+                let boost = frecency
+                    .map(|f| f.boost_score(&payload, now_unix_sec))
+                    .unwrap_or(0);
                 out.push(LauncherEntry {
                     title: r.name.clone(),
                     subtitle: r.subtitle.clone(),
                     category: LauncherCategory::Remote,
-                    payload: format!("{}{}", prefix, r.target),
+                    payload,
                     icon_png: None,
-                    score: sc,
+                    score: sc + boost,
                 });
             }
         }
@@ -481,13 +590,16 @@ pub fn search_launcher_v4(
     if allow_apps {
         for app in apps {
             if let Some(sc) = fuzzy_score(&effective_q_low, &app.name) {
+                let boost = frecency
+                    .map(|f| f.boost_score(&app.target_path, now_unix_sec))
+                    .unwrap_or(0);
                 out.push(LauncherEntry {
                     title: app.name.clone(),
                     subtitle: app.subtitle.clone(),
                     category: LauncherCategory::App,
                     payload: app.target_path.clone(),
                     icon_png: app.icon_png.clone(),
-                    score: sc + 20, // slight preference for installed apps
+                    score: sc + 20 + boost, // slight preference for installed apps + frecency
                 });
             }
         }
@@ -496,7 +608,7 @@ pub fn search_launcher_v4(
     if allow_system {
         for (title, sub, cat, payload) in builtins {
             let sc = if effective_q_low.is_empty() {
-                Some(if effective_filter == 4 { 100 } else { 5 })
+                Some(if effective_filter == 5 { 100 } else { 5 })
             } else {
                 fuzzy_score(&effective_q_low, title)
                     .or_else(|| fuzzy_score(&effective_q_low, sub).map(|s| s - 30))

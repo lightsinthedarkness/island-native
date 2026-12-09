@@ -526,3 +526,19 @@
   - `deploy.ps1 -SkipBuild`: deployed cleanly (`td\` intact 1 file, `v2\` rollback intact).
   - `--smoke-services`: `SMOKE_EXIT=0`, `SMOKE_FAILED=0`, `E2E_UI_CHECK: ok=true`.
   - *Not interactively tested from isolated `exebox` shell*: live `WinSta0\Default` Z-order recovery over overlapping topmost apps on primary desktop.
+
+
+## 2026-12-09 — Fase 2 (Arke-Inspired Clean-Room): Whole-Drive Compact SoA File Index, Frecency, Async Quick Preview & Arke IPC Bridge
+- **Implemented (100% clean-room Pure Rust, zero AGPL code copied, zero new Cargo crates):**
+  - **Compact SoA File Index & Query Engine (`v3/crates/island-core/src/file_index.rs`):** 16 B/node Struct-of-Arrays (`CompactFileIndex`) + deduplicated UTF-8 `NamePool` + 64-bit `ascii_char_mask` fast prefilter + `>4 GiB` overflow table + query parser (`f <query>`, `ext:pdf`, `size:>10mb`/`<500kb`, `dm:today/week/month/year`, `type:dir/file`, quoted `in:"Program Files"` with slash normalization).
+  - **14-Day Exponential-Decay Frecency (`FrecencyStore` + `FrecencyKind`):** Tracks File/Folder/App/Remote launches with 30s repeat dedup, strict local-drive File/Folder filtering for `top_recent_paths`, finite-weight validation, and serialized atomic saves to `%LOCALAPPDATA%\IslandNative\v3-frecency.json`.
+  - **Non-Admin Whole-Drive Indexer, Safe Reveal & Arke IPC Bridge (`v3/crates/island-win/src/services/file_index_svc.rs`):** Background multi-drive scanner (`FindFirstFileExW` + `FindExInfoBasic`, skipping `Windows`, `ProgramData`, `$Recycle.Bin`, `node_modules`, `.git`, `target`, symlinks/reparse points), lazy 4s startup + 15m auto-refresh + manual `Ctrl+R` / refresh icon rebuild (`build_gen` + RAII guard), off-UI-thread `WM_COPYDATA` (`0x454B5241`) JSON v1 bridge when `ArkeWindow` is running, safe `ILCreateFromPathW` + `SHOpenFolderAndSelectItems` / `ShellExecuteW` reveal (zero command-line injection), and hardened `build_file_quick_preview` (blocks `.env*`/`*.pem`/`*.key`/`*secret*`/cloud placeholders/UNC paths/image bombs >512 KB or >2048×2048).
+  - **Atelier Lens v5 Split-Pane File UI (`launcher_index.rs`, `launcher_draw.rs`, `launcher_ui.rs`, `main.rs`):** Added 6th tab (`Semua | File | Jendela | Remote | Aplikasi | Sistem`), live indexed count & latency badge + refresh button, async background Quick Preview (0 ms UI-thread disk I/O) with aspect-ratio image fitting, folder `"Cari di Dalam"` chip, `Ctrl+Enter` Reveal, `Ctrl+Q` AirDrop QR, `Ctrl+C` path copy, and `Ctrl+R` rebuild.
+- **Independent Code Review (`Phase 2 File Index & Arke IPC Reviewer`):** Fixed all 2 Critical, 4 High, 5 Medium, and 2 Low findings before final build.
+- **Observed Verification:**
+  - `cargo build --workspace --release`: **0 errors, 0 warnings** (`IslandNativeV3.exe` = **4.14 MB**, `IslandNativeTg.exe` = **0.49 MB**).
+  - `cargo test --workspace --release`: **42 passed, 0 failed** (`3` `island-core` unit + `27` `core_tests` + `2` `island-tg` + `10` `island-win`, including tie-pruning, `FrecencyKind` isolation, quoted `in:`, and sensitive `.env` preview blocking).
+  - `--render-test`: `RENDER_EXIT=0` (**47/47 PNGs**); visually inspected `v3-33-atelier-lens.png` and `v3-33b-atelier-lens-files.png` (0 overlap, 0 clipping).
+  - `--smoke-services`: `SMOKE_EXIT=0`, `E2E_UI_CHECK: ok=true notes=[]`, `SMOKE_FAILED=0`.
+  - `deploy.ps1 -SkipBuild`: deployed to `%LOCALAPPDATA%\IslandNative\v3\`, `td\` intact (`1 files`), `v2\` rollback intact (`True`).
+  - *Unverified in isolated `exebox` shell:* live interactive keyboard/click/indexing UX on primary `WinSta0\Default` desktop.

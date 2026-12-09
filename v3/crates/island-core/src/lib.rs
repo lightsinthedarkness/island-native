@@ -2,8 +2,9 @@
 
 pub mod bot;
 pub mod command_palette;
-pub mod fft;
 pub mod desktop_notes;
+pub mod fft;
+pub mod file_index;
 pub mod geometry;
 pub mod launcher_index;
 pub mod motion;

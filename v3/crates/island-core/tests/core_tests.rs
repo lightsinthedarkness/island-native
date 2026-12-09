@@ -1586,3 +1586,127 @@ fn telegram_toast_first_then_tdlib_backfills_chat_id_for_direct_reply() {
     assert!(!last.is_outgoing);
     assert!(last.text.contains("Gagal kirim"));
 }
+
+#[test]
+fn compact_file_index_filters_frecency_and_launcher_v5() {
+    use island_core::file_index::*;
+    use island_core::launcher_index::*;
+
+    let now = 1_750_000_000_u64;
+    let mut b = FileIndexBuilder::with_capacity(32);
+    let c = b.push_node(None, "C:", true, false, 0, now).unwrap();
+    let users = b.push_node(Some(c), "Users", true, false, 0, now).unwrap();
+    let me = b.push_node(Some(users), "Me", true, false, 0, now).unwrap();
+    let docs = b.push_node(Some(me), "Documents", true, false, 0, now).unwrap();
+    let dl = b.push_node(Some(me), "Downloads", true, false, 0, now).unwrap();
+    let proj = b.push_node(Some(me), "Projects", true, false, 0, now).unwrap();
+
+    b.push_node(Some(docs), "Laporan-Q4-2026.pdf", false, false, 2_500_000, now - 1_800);
+    b.push_node(Some(dl), "Laporan-Lama.pdf", false, false, 200_000, now - 40 * 86_400);
+    b.push_node(Some(dl), "BigISO.iso", false, false, 5_000_000_000, now - 3_600);
+    b.push_node(Some(proj), "main.rs", false, false, 18_400, now - 120);
+    b.push_node(Some(docs), "main.rs", false, false, 4_000, now - 86_400 * 10);
+
+    let idx = b.finish(12);
+    assert_eq!(idx.total_nodes(), 11);
+    // Deduplicated string pool: "main.rs" appears twice in nodes, once in unique names!
+    assert_eq!(idx.unique_names(), 10);
+
+    // 1. Extension + modified-date filter (`ext:pdf dm:today`)
+    let pdfs_today = idx.search("ext:pdf dm:today", now, None, 10);
+    assert_eq!(pdfs_today.len(), 1);
+    assert_eq!(pdfs_today[0].name, "Laporan-Q4-2026.pdf");
+    assert_eq!(pdfs_today[0].full_path, r"C:\Users\Me\Documents\Laporan-Q4-2026.pdf");
+
+    // 2. Large-file (>4 GiB overflow table) size filter (`size:>4gb`)
+    let huge = idx.search("size:>4gb", now, None, 10);
+    assert_eq!(huge.len(), 1);
+    assert_eq!(huge[0].name, "BigISO.iso");
+    assert_eq!(huge[0].size_bytes, 5_000_000_000);
+
+    // 3. `in:` path filter & `type:dir`
+    let in_dl = idx.search("laporan in:downloads", now, None, 10);
+    assert_eq!(in_dl.len(), 1);
+    assert_eq!(in_dl[0].name, "Laporan-Lama.pdf");
+    let dirs = idx.search("proj type:dir", now, None, 10);
+    assert_eq!(dirs.len(), 1);
+    assert!(dirs[0].is_dir);
+
+    // 4. Exponential-decay Frecency lifts frequently visited copy of same-named file to #1
+    let mut frec = FrecencyStore::default();
+    frec.record_visit(
+        r"C:\Users\Me\Documents\main.rs",
+        "main.rs",
+        FrecencyKind::File,
+        now - 120,
+    );
+    frec.record_visit(
+        r"C:\Users\Me\Documents\main.rs",
+        "main.rs",
+        FrecencyKind::File,
+        now - 60,
+    );
+    // Within 30s repeat gap -> deduped cleanly
+    let w_before = frec.boost_score(r"C:\Users\Me\Documents\main.rs", now);
+    frec.record_visit(
+        r"C:\Users\Me\Documents\main.rs",
+        "main.rs",
+        FrecencyKind::File,
+        now - 45,
+    );
+    assert_eq!(frec.boost_score(r"C:\Users\Me\Documents\main.rs", now), w_before);
+
+    let mains = idx.search("f main.rs", now, Some(&frec), 10);
+    assert_eq!(mains.len(), 2);
+    assert_eq!(mains[0].full_path, r"C:\Users\Me\Documents\main.rs");
+
+    // 5. Atelier Lens v5 maps file search syntax automatically to File results
+    assert!(is_file_search_syntax("ext:pdf dm:today"));
+    assert!(is_file_search_syntax("f laporan"));
+    let v5 = search_launcher_v5("f main.rs", &[], &[], &[], &mains, Some(&frec), now, 0);
+    assert!(!v5.is_empty());
+    assert_eq!(v5[0].category, LauncherCategory::File);
+    assert_eq!(v5[0].payload, r"C:\Users\Me\Documents\main.rs");
+
+    // 6. Regression: Remote/App frecency entries must NEVER pollute top_recent_paths (File tab)
+    frec.record_visit("rdp:prod-db", "prod-db", FrecencyKind::Remote, now - 10);
+    frec.record_visit("ssh:oracle-vm", "oracle-vm", FrecencyKind::Remote, now - 5);
+    frec.record_visit(r"C:\Program Files\Code\Code.exe", "Code", FrecencyKind::App, now - 2);
+    frec.record_visit(r"C:\Users\Me\Projects", "Projects", FrecencyKind::Folder, now - 1);
+    let recent_files = frec.top_recent_paths(now, 10);
+    assert_eq!(recent_files.len(), 2);
+    assert!(recent_files.iter().all(|e| matches!(e.kind, FrecencyKind::File | FrecencyKind::Folder)));
+    assert!(!recent_files.iter().any(|e| e.key.starts_with("rdp:") || e.key.starts_with("ssh:")));
+
+    // 7. Regression: save_to + load_from roundtrip & non-finite weight sanitization
+    let tmp_frec = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("frecency_rt.json");
+    let _ = std::fs::remove_file(&tmp_frec);
+    frec.save_to(&tmp_frec).expect("save frecency");
+    let reloaded = FrecencyStore::load_from(&tmp_frec, now);
+    assert_eq!(reloaded.top_recent_paths(now, 10).len(), 2);
+    let _ = std::fs::remove_file(&tmp_frec);
+
+    // 8. Regression: quoted `in:"Program Files"` & forward-slash normalization + equal-score tie-pruning
+    let mut b2 = FileIndexBuilder::with_capacity(64);
+    let c2 = b2.push_node(None, "C:", true, false, 0, now).unwrap();
+    let pf = b2.push_node(Some(c2), "Program Files", true, false, 0, now).unwrap();
+    for i in 0..25_u64 {
+        b2.push_node(
+            Some(pf),
+            &format!("doc-{:02}.pdf", i),
+            false,
+            false,
+            1_024,
+            now - (25 - i) * 60,
+        );
+    }
+    let idx2 = b2.finish(3);
+    // All 25 PDFs are same-day (equal score); newest (`doc-24.pdf`) MUST win when limit=5!
+    let top5 = idx2.search(r#"ext:pdf in:"Program Files""#, now, None, 5);
+    assert_eq!(top5.len(), 5);
+    assert_eq!(top5[0].name, "doc-24.pdf");
+    // Forward-slash normalization (`in:c:/program`) also matches Windows backslashes
+    let slash_q = idx2.search("ext:pdf in:c:/program", now, None, 3);
+    assert_eq!(slash_q.len(), 3);
+    assert_eq!(slash_q[0].name, "doc-24.pdf");
+}

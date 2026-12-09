@@ -1,5 +1,6 @@
 pub mod agent_pipe;
 pub mod audio_hud;
+pub mod file_index_svc;
 pub mod hardware;
 pub mod http;
 pub mod launcher;

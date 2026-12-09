@@ -895,6 +895,92 @@ pub fn run_all_surface_renders(out_dir: &Path) -> i32 {
         )
         .is_ok();
 
+    // 33b. Atelier Lens — Whole-Drive Instant File Search + Quick Preview
+    let sample_file_hits = vec![
+        island_core::file_index::FileSearchHit {
+            name: "main.rs".into(),
+            full_path: r"C:\Users\Administrator\Projects\islandnatif\v3\src\main.rs".into(),
+            parent_dir: r"C:\Users\Administrator\Projects\islandnatif\v3\src".into(),
+            is_dir: false,
+            size_bytes: 148_200,
+            mtime_unix_sec: 1_700_000_000 - 300,
+            score: 480,
+        },
+        island_core::file_index::FileSearchHit {
+            name: "Laporan-Q4-2026.pdf".into(),
+            full_path: r"C:\Users\Administrator\Documents\Laporan-Q4-2026.pdf".into(),
+            parent_dir: r"C:\Users\Administrator\Documents".into(),
+            is_dir: false,
+            size_bytes: 2_450_000,
+            mtime_unix_sec: 1_700_000_000 - 7_200,
+            score: 420,
+        },
+        island_core::file_index::FileSearchHit {
+            name: "islandnatif".into(),
+            full_path: r"C:\Users\Administrator\Projects\islandnatif".into(),
+            parent_dir: r"C:\Users\Administrator\Projects".into(),
+            is_dir: true,
+            size_bytes: 0,
+            mtime_unix_sec: 1_700_000_000 - 600,
+            score: 390,
+        },
+    ];
+    let mut lvf = LauncherViewState {
+        filter_idx: 1,
+        results: island_core::launcher_index::search_launcher_v5(
+            "f main",
+            &sample_apps,
+            &[],
+            &[],
+            &sample_file_hits,
+            None,
+            1_700_000_000,
+            1,
+        ),
+        selected: 0,
+        now_ms: 0,
+        tiling_enabled: false,
+        tiling_layout: TileLayout::Bsp,
+        theme: CustomTheme::obsidian_atelier(),
+        accent_hex: "#38BDF8".into(),
+        file_status_badge: "184.2K file · 1.3 ms".into(),
+        file_preview: Some(island_win::services::file_index_svc::FileQuickPreview {
+            path: r"C:\Users\Administrator\Projects\islandnatif\v3\src\main.rs".into(),
+            is_dir: false,
+            meta_line: "RS · 145 KB · 5 mnt lalu".into(),
+            parent_dir: r"C:\Users\Administrator\Projects\islandnatif\v3\src".into(),
+            lines: vec![
+                "fn main() {".into(),
+                "    init_ui_thread_environment();".into(),
+                "    let index = FileIndexHandle::default();".into(),
+                "    index.trigger_rebuild();".into(),
+                "    run_event_loop();".into(),
+            ],
+            image_bytes: None,
+            image_dims: None,
+        }),
+        ..Default::default()
+    };
+    lvf.input.set_text("f main", 0);
+    lvf.input.focus(0);
+    ok &= d2d
+        .render_to_png(
+            &out_dir.join("v3-33b-atelier-lens-files.png"),
+            LAUNCHER_W_DIP,
+            LAUNCHER_H_DIP,
+            2.0,
+            |rt, ctx| {
+                let _ = draw_launcher_frame(
+                    rt,
+                    ctx,
+                    LAUNCHER_W_DIP as f32,
+                    LAUNCHER_H_DIP as f32,
+                    &lvf,
+                );
+            },
+        )
+        .is_ok();
+
     // 34. Atelier Canvas — Original Wallpaper-Layer Desktop Widgets (Hero Clock + Arc Gauges + Media)
     let wv = DesktopWidgetView {
         clock_text: "16:28".into(),

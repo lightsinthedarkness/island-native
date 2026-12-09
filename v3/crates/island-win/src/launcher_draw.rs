@@ -1,7 +1,8 @@
 use crate::d2d::{
     color_hex, color_rgba, draw_line, draw_soft_shadow, fill_circle, fill_rounded_rect,
-    stroke_rounded_rect, D2dContext, ALIGN_CENTER, ALIGN_LEFT,
+    stroke_rounded_rect, D2dContext, ALIGN_CENTER, ALIGN_LEFT, ALIGN_RIGHT,
 };
+use crate::services::file_index_svc::FileQuickPreview;
 use crate::text_input::TextInputState;
 use island_core::geometry::RectF;
 use island_core::launcher_index::{LauncherCategory, LauncherEntry};
@@ -17,6 +18,7 @@ pub struct LauncherHitMap {
     pub filter_tabs: Vec<(usize, RectF)>,
     pub result_rows: Vec<(usize, RectF)>,
     pub quick_chips: Vec<(String, RectF)>,
+    pub refresh_index_btn: RectF,
     pub panel_rect: RectF,
 }
 
@@ -31,6 +33,8 @@ pub struct LauncherViewState {
     pub tiling_layout: TileLayout,
     pub theme: CustomTheme,
     pub accent_hex: String,
+    pub file_status_badge: String,
+    pub file_preview: Option<FileQuickPreview>,
 }
 
 impl Default for LauncherViewState {
@@ -45,6 +49,8 @@ impl Default for LauncherViewState {
             tiling_layout: TileLayout::Bsp,
             theme: CustomTheme::default(),
             accent_hex: "#38BDF8".into(),
+            file_status_badge: String::new(),
+            file_preview: None,
         }
     }
 }
@@ -98,9 +104,9 @@ pub fn draw_launcher_frame(
     if v.input.text.is_empty() {
         ctx.draw_text(
             rt,
-            "Cari jendela (@), RDP/SSH, '+ catatan Obsidian', '> cmd'…",
+            "Cari file (f / ext:pdf), jendela (@), RDP/SSH, '+ Obsidian', '> cmd'…",
             text_r,
-            14.2,
+            13.6,
             false,
             color_rgba(148, 163, 184, 0.72),
             ALIGN_LEFT,
@@ -179,12 +185,12 @@ pub fn draw_launcher_frame(
         None,
     );
 
-    // Filter tabs row (Semua | Jendela | Remote | Aplikasi | Sistem)
+    // Filter tabs row (Semua | File | Jendela | Remote | Aplikasi | Sistem) + live File Index badge
     let tab_y = sep_y + 10.0;
-    let tabs = ["Semua", "Jendela", "Remote", "Aplikasi", "Sistem"];
+    let tabs = ["Semua", "File", "Jendela", "Remote", "Aplikasi", "Sistem"];
     let mut tx = panel.left + 18.0;
     for (idx, lbl) in tabs.iter().enumerate() {
-        let tw = (ctx.measure_text_width(lbl, 11.0, true) + 20.0).max(54.0);
+        let tw = (ctx.measure_text_width(lbl, 10.8, true) + 18.0).max(46.0);
         let tr = RectF::new(tx, tab_y, tx + tw, tab_y + 24.0);
         hits.filter_tabs.push((idx, tr));
         let active = idx == v.filter_idx;
@@ -196,7 +202,7 @@ pub fn draw_launcher_frame(
             rt,
             lbl,
             tr,
-            11.0,
+            10.8,
             active,
             if active {
                 color_hex(&v.theme.text_hex, 1.0)
@@ -206,7 +212,35 @@ pub fn draw_launcher_frame(
             ALIGN_CENTER,
             false,
         );
-        tx += tw + 6.0;
+        tx += tw + 5.0;
+    }
+
+    if tx + 26.0 < panel.right - 20.0 {
+        let ref_btn = RectF::new(panel.right - 38.0, tab_y + 1.0, panel.right - 16.0, tab_y + 23.0);
+        hits.refresh_index_btn = ref_btn;
+        fill_rounded_rect(rt, ref_btn, 10.0, color_hex(&v.theme.card_hex, 0.78));
+        ctx.draw_glyph(
+            rt,
+            "\u{E72C}",
+            ref_btn,
+            10.5,
+            color_hex(&v.theme.secondary_hex, 0.90),
+        );
+        if !v.file_status_badge.is_empty() {
+            let badge_box = RectF::new(tx + 4.0, tab_y, ref_btn.left - 6.0, tab_y + 24.0);
+            if badge_box.width() > 28.0 {
+                ctx.draw_text(
+                    rt,
+                    &v.file_status_badge,
+                    badge_box,
+                    10.0,
+                    false,
+                    color_hex(&v.theme.secondary_hex, 0.85),
+                    ALIGN_RIGHT,
+                    true,
+                );
+            }
+        }
     }
 
     // Split-Pane body: Left Results (60%) | Right Live Inspector (40%)
@@ -282,70 +316,197 @@ pub fn draw_launcher_frame(
         }
     }
 
-    // Right Pane: Live Context Inspector + Quick Atelier Chips
+    // Right Pane: Live Context Inspector / File Quick Preview + Quick Atelier Chips
     let ins_l = split_x + 14.0;
     let ins_r = panel.right - 16.0;
+    let selected_is_fs = v
+        .results
+        .get(v.selected)
+        .map(|it| matches!(it.category, LauncherCategory::File | LauncherCategory::Folder))
+        .unwrap_or(false);
+
     if let Some(sel_item) = v.results.get(v.selected) {
-        let hero_card = RectF::new(ins_l, body_top, ins_r, body_top + 132.0);
-        fill_rounded_rect(rt, hero_card, 16.0, color_hex(&v.theme.card_hex, 0.85));
-        stroke_rounded_rect(
-            rt,
-            hero_card.inflate(-0.5, -0.5),
-            16.0,
-            1.0,
-            color_rgba(255, 255, 255, 0.08),
-        );
+        if selected_is_fs {
+            let prev_card = RectF::new(ins_l, body_top, ins_r, body_top + 142.0);
+            fill_rounded_rect(rt, prev_card, 14.0, color_hex(&v.theme.card_hex, 0.88));
+            stroke_rounded_rect(
+                rt,
+                prev_card.inflate(-0.5, -0.5),
+                14.0,
+                1.0,
+                color_rgba(255, 255, 255, 0.09),
+            );
 
-        let big_icon = RectF::new(
-            hero_card.mid_x() - 22.0,
-            hero_card.top + 14.0,
-            hero_card.mid_x() + 22.0,
-            hero_card.top + 58.0,
-        );
-        draw_entry_icon(rt, ctx, big_icon, sel_item, accent, &v.theme.surface_hex);
+            let mini_ico = RectF::new(
+                prev_card.left + 10.0,
+                prev_card.top + 10.0,
+                prev_card.left + 34.0,
+                prev_card.top + 34.0,
+            );
+            draw_entry_icon(rt, ctx, mini_ico, sel_item, accent, &v.theme.surface_hex);
+            ctx.draw_text(
+                rt,
+                &sel_item.title,
+                RectF::new(mini_ico.right + 8.0, prev_card.top + 8.0, prev_card.right - 10.0, prev_card.top + 24.0),
+                11.8,
+                true,
+                color_hex(&v.theme.text_hex, 1.0),
+                ALIGN_LEFT,
+                false,
+            );
+            let meta_txt = v
+                .file_preview
+                .as_ref()
+                .map(|p| p.meta_line.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(sel_item.category.label());
+            ctx.draw_text(
+                rt,
+                meta_txt,
+                RectF::new(mini_ico.right + 8.0, prev_card.top + 23.0, prev_card.right - 10.0, prev_card.top + 37.0),
+                9.8,
+                true,
+                color_hex(accent, 0.95),
+                ALIGN_LEFT,
+                false,
+            );
 
-        ctx.draw_text(
-            rt,
-            &sel_item.title,
-            RectF::new(hero_card.left + 12.0, big_icon.bottom + 8.0, hero_card.right - 12.0, big_icon.bottom + 28.0),
-            13.0,
-            true,
-            color_hex(&v.theme.text_hex, 1.0),
-            ALIGN_CENTER,
-            false,
-        );
-        ctx.draw_text(
-            rt,
-            sel_item.category.label(),
-            RectF::new(hero_card.left + 12.0, big_icon.bottom + 28.0, hero_card.right - 12.0, big_icon.bottom + 44.0),
-            10.5,
-            true,
-            color_hex(accent, 0.95),
-            ALIGN_CENTER,
-            false,
-        );
-        ctx.draw_text(
-            rt,
-            &sel_item.subtitle,
-            RectF::new(hero_card.left + 12.0, big_icon.bottom + 44.0, hero_card.right - 12.0, hero_card.bottom - 8.0),
-            10.0,
-            false,
-            color_hex(&v.theme.secondary_hex, 0.85),
-            ALIGN_CENTER,
-            false,
-        );
+            let body_box = RectF::new(
+                prev_card.left + 10.0,
+                prev_card.top + 42.0,
+                prev_card.right - 10.0,
+                prev_card.bottom - 8.0,
+            );
+            fill_rounded_rect(rt, body_box, 9.0, color_hex(&v.theme.surface_hex, 0.72));
+
+            let mut drew_img = false;
+            if let Some(prev) = &v.file_preview {
+                if let Some(bytes) = &prev.image_bytes {
+                    if let Some(bmp) = ctx.decode_bitmap(rt, bytes) {
+                        let inner = body_box.inflate(-4.0, -4.0);
+                        let dest = if let Some((iw, ih)) = prev.image_dims {
+                            if iw > 0 && ih > 0 {
+                                let scale = (inner.width() / iw as f32)
+                                    .min(inner.height() / ih as f32);
+                                let dw = (iw as f32 * scale).max(1.0);
+                                let dh = (ih as f32 * scale).max(1.0);
+                                let dx = inner.left + (inner.width() - dw) * 0.5;
+                                let dy = inner.top + (inner.height() - dh) * 0.5;
+                                RectF::new(dx, dy, dx + dw, dy + dh)
+                            } else {
+                                inner
+                            }
+                        } else {
+                            inner
+                        };
+                        ctx.draw_rounded_bitmap(rt, &bmp, dest, 6.0, 1.0);
+                        drew_img = true;
+                    }
+                }
+                if !drew_img {
+                    let mut ly = body_box.top + 5.0;
+                    for line in prev.lines.iter().take(5) {
+                        ctx.draw_text(
+                            rt,
+                            line,
+                            RectF::new(body_box.left + 7.0, ly, body_box.right - 7.0, ly + 15.0),
+                            9.6,
+                            false,
+                            color_hex(&v.theme.text_hex, 0.84),
+                            ALIGN_LEFT,
+                            false,
+                        );
+                        ly += 15.5;
+                    }
+                }
+            }
+        } else {
+            let hero_card = RectF::new(ins_l, body_top, ins_r, body_top + 132.0);
+            fill_rounded_rect(rt, hero_card, 16.0, color_hex(&v.theme.card_hex, 0.85));
+            stroke_rounded_rect(
+                rt,
+                hero_card.inflate(-0.5, -0.5),
+                16.0,
+                1.0,
+                color_rgba(255, 255, 255, 0.08),
+            );
+
+            let big_icon = RectF::new(
+                hero_card.mid_x() - 22.0,
+                hero_card.top + 14.0,
+                hero_card.mid_x() + 22.0,
+                hero_card.top + 58.0,
+            );
+            draw_entry_icon(rt, ctx, big_icon, sel_item, accent, &v.theme.surface_hex);
+
+            ctx.draw_text(
+                rt,
+                &sel_item.title,
+                RectF::new(hero_card.left + 12.0, big_icon.bottom + 8.0, hero_card.right - 12.0, big_icon.bottom + 28.0),
+                13.0,
+                true,
+                color_hex(&v.theme.text_hex, 1.0),
+                ALIGN_CENTER,
+                false,
+            );
+            ctx.draw_text(
+                rt,
+                sel_item.category.label(),
+                RectF::new(hero_card.left + 12.0, big_icon.bottom + 28.0, hero_card.right - 12.0, big_icon.bottom + 44.0),
+                10.5,
+                true,
+                color_hex(accent, 0.95),
+                ALIGN_CENTER,
+                false,
+            );
+            ctx.draw_text(
+                rt,
+                &sel_item.subtitle,
+                RectF::new(hero_card.left + 12.0, big_icon.bottom + 44.0, hero_card.right - 12.0, hero_card.bottom - 8.0),
+                10.0,
+                false,
+                color_hex(&v.theme.secondary_hex, 0.85),
+                ALIGN_CENTER,
+                false,
+            );
+        }
     }
 
     // Quick Atelier Actions Grid (2×2 chips) in bottom-right inspector
-    let q_top = body_top + 144.0;
+    let q_top = if selected_is_fs {
+        body_top + 150.0
+    } else {
+        body_top + 144.0
+    };
     let cw = (ins_r - ins_l - 8.0) * 0.5;
-    let ch = 36.0_f32;
-    let chips: [(&str, &str, bool); 4] = [
-        ("Remote RDP/SSH", "tab:remote", v.filter_idx == 2),
-        ("Jendela Aktif", "tab:windows", v.filter_idx == 1),
-        ("Screen OCR", "sys:screen_ocr", false),
-        ("Bersihkan Temp", "sys:clean_temp", false),
-    ];
+    let ch = if selected_is_fs { 33.0_f32 } else { 36.0_f32 };
+    let selected_is_dir = v
+        .results
+        .get(v.selected)
+        .map(|it| it.category == LauncherCategory::Folder)
+        .unwrap_or(false);
+    let chips: [(&str, &str, bool); 4] = if selected_is_dir {
+        [
+            ("Buka (Enter)", "file:open", true),
+            ("Buka Folder", "file:reveal", false),
+            ("Cari di Dalam", "file:in_dir", false),
+            ("Salin Path", "file:copy_path", false),
+        ]
+    } else if selected_is_fs {
+        [
+            ("Buka (Enter)", "file:open", true),
+            ("Buka Folder", "file:reveal", false),
+            ("Kirim QR", "file:qr", false),
+            ("Salin Path", "file:copy_path", false),
+        ]
+    } else {
+        [
+            ("Cari File", "tab:files", v.filter_idx == 1),
+            ("Remote RDP/SSH", "tab:remote", v.filter_idx == 3),
+            ("Screen OCR", "sys:screen_ocr", false),
+            ("Bersihkan Temp", "sys:clean_temp", false),
+        ]
+    };
     for (i, (label, act, highlighted)) in chips.iter().enumerate() {
         let r = i / 2;
         let c = i % 2;
@@ -397,7 +558,7 @@ pub fn draw_launcher_frame(
     fill_circle(rt, panel.left + 22.0, foot_y + 9.0, 3.0, color_hex(accent, 0.9));
     ctx.draw_text(
         rt,
-        "Enter Buka  ·  Tab Filter  ·  @ Jendela  ·  + Obsidian  ·  Esc Tutup",
+        "Enter Buka  ·  Ctrl+Enter Folder  ·  Ctrl+Q QR  ·  Tab Filter  ·  Esc Tutup",
         RectF::new(panel.left + 32.0, foot_y, panel.right - 18.0, foot_y + 18.0),
         10.0,
         false,
@@ -426,6 +587,8 @@ fn draw_entry_icon(
         }
     }
     let (glyph, tint) = match item.category {
+        LauncherCategory::File => ("\u{E8A5}", "#38BDF8"),
+        LauncherCategory::Folder => ("\u{E8B7}", "#FF9F0A"),
         LauncherCategory::Window => ("\u{E737}", "#38BDF8"),
         LauncherCategory::Remote => ("\u{E7F4}", "#30D158"),
         LauncherCategory::Note => ("\u{E70B}", "#BF5AF2"),
