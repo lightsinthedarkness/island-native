@@ -98,14 +98,18 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos,
-    GetMessagePos, GetMessageW, GetWindowLongPtrW, KillTimer, LoadCursorW, PostMessageW,
-    PostQuitMessage, RegisterClassExW, SetTimer, SetWindowLongPtrW, ShowWindow, TranslateMessage,
-    CREATESTRUCTW, GWLP_USERDATA, IDC_ARROW, MA_ACTIVATE, MA_NOACTIVATE, MSG, SW_HIDE,
-    SW_SHOWNOACTIVATE, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_CREATE, WM_DESTROY,
-    WM_DPICHANGED, WM_DROPFILES, WM_ENDSESSION, WM_HOTKEY, WM_KEYDOWN, WM_KILLFOCUS,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEWHEEL, WM_NCCREATE, WM_QUERYENDSESSION,
-    WM_RBUTTONUP, WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WTS_SESSION_LOGON, WTS_SESSION_UNLOCK,
+    GetMessagePos, GetMessageW, GetWindowLongPtrW, GetWindowLongW, IsWindowVisible, KillTimer,
+    LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, TranslateMessage, CREATESTRUCTW, GWLP_USERDATA, GWL_EXSTYLE,
+    HWND_TOPMOST, IDC_ARROW, MA_ACTIVATE, MA_NOACTIVATE, MSG, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE,
+    WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ENDSESSION, WM_HOTKEY, WM_KEYDOWN,
+    WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEWHEEL, WM_MOVE,
+    WM_NCCALCSIZE, WM_NCCREATE, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SHOWWINDOW, WM_SIZE,
+    WM_STYLECHANGED, WM_STYLECHANGING, WM_TIMER, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING,
+    WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WTS_SESSION_LOGON,
+    WTS_SESSION_UNLOCK,
 };
 
 const CANVAS_W_DIP: u32 = 540;
@@ -418,6 +422,12 @@ impl AppState {
                     let _ = ShowWindow(self.hwnd, SW_HIDE);
                 }
                 self.visible_on_screen = false;
+                island_win::log_info(&format!(
+                    "Notch hidden (notch_visible={} fullscreen={} lock_screen={})",
+                    self.settings.notch_visible,
+                    self.fullscreen_hidden,
+                    self.lock_screen.is_open()
+                ));
             }
             self.dirty = false;
             return;
@@ -479,7 +489,7 @@ impl AppState {
         let view = &self.view;
         let mut new_hits = NotchHitMap::default();
 
-        let _ = self.surface.render_and_present(
+        let present_res = self.surface.render_and_present(
             self.hwnd,
             win_x_px,
             win_y_px,
@@ -489,6 +499,24 @@ impl AppState {
                 new_hits = draw_notch_frame(rt, ctx, CANVAS_W_DIP as f32, settings, view);
             },
         );
+        if let Err(err) = present_res {
+            island_win::log_err(&format!("Notch render_and_present failed: {err:?}; recreating surface"));
+            if let Ok(rebuilt) =
+                LayeredSurface::new(&self.d2d, CANVAS_W_DIP, CANVAS_H_DIP, self.dpi_scale)
+            {
+                self.surface = rebuilt;
+                let _ = self.surface.render_and_present(
+                    self.hwnd,
+                    win_x_px,
+                    win_y_px,
+                    255,
+                    &self.d2d,
+                    |rt, ctx| {
+                        new_hits = draw_notch_frame(rt, ctx, CANVAS_W_DIP as f32, settings, view);
+                    },
+                );
+            }
+        }
 
         self.hits = new_hits;
         // Toggle WS_EX_TRANSPARENT so tucked 76x3 hairline is 100% click-through!
@@ -502,7 +530,12 @@ impl AppState {
             unsafe {
                 let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
             }
+            ensure_notch_topmost(self.hwnd);
             self.visible_on_screen = true;
+            island_win::log_info(&format!(
+                "Notch shown (surface={:?} x={} y={} dpi={:.2})",
+                self.sm.current_surface, win_x_px, win_y_px, self.dpi_scale
+            ));
         }
         self.dirty = false;
     }
@@ -1670,6 +1703,19 @@ impl AppState {
             if !self.benchmark_mode && self.settings.replace_taskbar {
                 self.taskbar.enforce_hidden_if_needed();
             }
+            // Self-heal Notch visibility & HWND_TOPMOST Z-order if externally hidden or demoted
+            let should_be_visible_now =
+                self.settings.notch_visible && !self.fullscreen_hidden && !self.lock_screen.is_open();
+            if should_be_visible_now && !self.hwnd.0.is_null() {
+                unsafe {
+                    if !IsWindowVisible(self.hwnd).as_bool() {
+                        self.visible_on_screen = false;
+                        self.dirty = true;
+                    } else if (GetWindowLongW(self.hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) == 0 {
+                        ensure_notch_topmost(self.hwnd);
+                    }
+                }
+            }
             if !self.benchmark_mode
                 && self.settings.tiling_enabled
                 && now_ms - self.last_tiling_tick_ms >= 650
@@ -1744,10 +1790,10 @@ impl AppState {
 
         // Fast 40ms cursor edge-wake & instant cursor-away tuck
         if let Some((px, py)) = get_cursor_pos_px() {
-            let scale = self.dpi_scale.max(0.5) as f64;
+            let screen = get_primary_screen_info();
+            let scale = screen.dpi_scale.max(0.5) as f64;
             let cx_dip = px as f64 / scale;
             let cy_dip = py as f64 / scale;
-            let screen = get_primary_screen_info();
             let local_y_dip = cy_dip - screen.top_px as f64 / scale;
 
             // Compute target-aware pill rect so opening spring animations never bounce-shut mid-glide
@@ -1778,6 +1824,7 @@ impl AppState {
                     is_left_mouse_button_down(),
                 ) {
                     self.sm.untuck(now_ms);
+                    ensure_notch_topmost(self.hwnd);
                     self.sync_target_shape();
                 }
             } else if should_auto_tuck_on_cursor_away(
@@ -1831,12 +1878,20 @@ impl AppState {
             }
         }
 
-        if self.dirty {
+        let should_be_visible =
+            self.settings.notch_visible && !self.fullscreen_hidden && !self.lock_screen.is_open();
+        if self.dirty || (should_be_visible && !self.visible_on_screen) {
             self.render_now();
         }
 
         self.tick_dock();
         self.tick_aux_windows();
+        // Re-check immediately after tick_aux_windows in case Lock Screen / Boot Intro just closed!
+        let should_be_visible_after =
+            self.settings.notch_visible && !self.fullscreen_hidden && !self.lock_screen.is_open();
+        if self.dirty || (should_be_visible_after && !self.visible_on_screen) {
+            self.render_now();
+        }
         self.ensure_anim_timer();
     }
 
@@ -2654,15 +2709,18 @@ impl AppState {
             ) {
                 LockScreenAction::Unlocked => {
                     self.sync_service_hints();
+                    self.dirty = true;
                     self.on_session_unlocked(false);
                 }
                 LockScreenAction::IntroFinished { cold_boot } => {
                     self.last_login_intro_ms = now_unix_ms();
                     self.sync_service_hints();
+                    self.dirty = true;
                     self.on_session_unlocked(cold_boot);
                 }
                 LockScreenAction::LockWindows => {
                     self.sync_service_hints();
+                    self.dirty = true;
                     execute_power_action("lock");
                 }
                 LockScreenAction::MediaTogglePlay => {
@@ -3051,6 +3109,23 @@ impl AppState {
     }
 }
 
+fn ensure_notch_topmost(hwnd: HWND) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+
 unsafe extern "system" fn wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -3062,6 +3137,22 @@ unsafe extern "system" fn wnd_proc(
         if !cs.is_null() {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, (*cs).lpCreateParams as isize);
         }
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+
+    // Pure DefWindowProc passthroughs MUST bypass `&mut AppState` so synchronous Win32 calls
+    // (ShowWindow, SetWindowPos, SetWindowLongW) inside handlers never alias `&mut AppState`.
+    if matches!(
+        msg,
+        WM_WINDOWPOSCHANGING
+            | WM_WINDOWPOSCHANGED
+            | WM_SHOWWINDOW
+            | WM_STYLECHANGING
+            | WM_STYLECHANGED
+            | WM_NCCALCSIZE
+            | WM_MOVE
+            | WM_SIZE
+    ) {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
 
@@ -3112,9 +3203,11 @@ unsafe extern "system" fn wnd_proc(
                     }
                 }
                 set_window_no_activate(hwnd, true);
+                ensure_notch_topmost(hwnd);
             }
         } else {
             set_window_no_activate(hwnd, true);
+            ensure_notch_topmost(hwnd);
         }
         return LRESULT(0);
     }

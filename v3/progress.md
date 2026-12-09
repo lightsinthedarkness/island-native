@@ -482,3 +482,15 @@
   - `deploy.ps1 -SkipBuild`: deployed cleanly (`td\` intact 1 file, `v2\` rollback intact).
   - `--smoke-services`: `SMOKE_EXIT=0`, `SMOKE_FAILED=0`, `E2E_UI_CHECK: ok=true`.
   - *Not interactively tested from isolated `exebox` shell*: live `SPI_SETWORKAREA` expansion of maximized windows on primary desktop `WinSta0\Default`.
+
+## 2026-12-09 — Fix Missing Notch While Dock Is Visible (Visibility Recovery, `HWND_TOPMOST` Self-Heal & D2D Surface Recovery)
+- **Root Causes Fixed (`v3/crates/island-app/src/main.rs`):**
+  1. **Missing `!self.visible_on_screen` recovery while `Tucked`:** When Notch was hidden by Boot Intro, Lock Screen, or Fullscreen (`ShowWindow(SW_HIDE)`, `visible_on_screen = false`, `dirty = false`) while `NotchAutoHide = True` (`IslandSurface::Tucked`), Dock recovered immediately via `!self.visible_on_screen`, whereas Notch only checked `if self.dirty` and stayed permanently `SW_HIDE`. Added `should_be_visible && !self.visible_on_screen` recovery both before and after `tick_aux_windows()`, plus `self.dirty = true` on `LockScreenAction::{Unlocked, IntroFinished, LockWindows}`.
+  2. **`HWND_TOPMOST` Z-order demotion & external hide self-healing:** Added `ensure_notch_topmost(hwnd)` (`SetWindowPos(..., HWND_TOPMOST, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)`) on show transition, top-edge `untuck`, `WM_ACTIVATE_FOR_TYPING` focus release, and slow-tick self-heal (`!IsWindowVisible` / missing `WS_EX_TOPMOST`), plus `wnd_proc` pure-passthrough fast-path (`WM_WINDOWPOSCHANGING/CHANGED`, `WM_SHOWWINDOW`, `WM_STYLECHANGING/CHANGED`, `WM_NCCALCSIZE`, `WM_MOVE`, `WM_SIZE`) before `&mut AppState` so synchronous Win32 notifications never alias `&mut AppState`.
+  3. **Silent `render_and_present` failure swallowing & DPI mismatch:** Logged `Notch render_and_present` failures and recreated `LayeredSurface` with one retry, added one-shot `Notch hidden` / `Notch shown` transition logs to `v3-app.log`, and fixed cursor top-edge wake to use `screen.dpi_scale.max(0.5)`.
+- **Verification (Observed):**
+  - `cargo test --workspace --release`: **39 passed; 0 failed**, **0 warnings**.
+  - `cargo build --workspace --release`: exit `0`, **0 warnings**.
+  - `deploy.ps1 -SkipBuild`: deployed cleanly (`td\` intact 1 file, `v2\` rollback intact).
+  - `--smoke-services` (Medium-IL deployed exe): `SMOKE_EXIT=0`, `SMOKE_FAILED=0`, `E2E_UI_CHECK: ok=true notes=[]`.
+  - *Not interactively tested from isolated `exebox` shell*: live `WinSta0\Default` visual Notch rendering/untuck on user's desktop.
