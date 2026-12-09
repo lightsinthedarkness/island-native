@@ -1,0 +1,31 @@
+{
+    "version": "4.1.0",
+    "description": "Lightweight Pure Rust Windows 11 Dynamic Island, Glass Dock, Instant Whole-Drive File Launcher (Atelier Lens), and Desktop Ops Shell",
+    "homepage": "https://github.com/lightsinthedarkness/island-native",
+    "license": "MIT",
+    "architecture": {
+        "64bit": {
+            "url": "https://github.com/lightsinthedarkness/island-native/releases/download/v4.1.0/IslandNative-v4.1.0-win64.zip",
+            "hash": "REPLACE_ON_RELEASE_FROM_SHA256SUMS"
+        }
+    },
+    "bin": "IslandNativeV3.exe",
+    "shortcuts": [
+        [
+            "IslandNativeV3.exe",
+            "IslandNative"
+        ]
+    ],
+    "checkver": "github",
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": "https://github.com/lightsinthedarkness/island-native/releases/download/v$version/IslandNative-v$version-win64.zip",
+                "hash": {
+                    "url": "https://github.com/lightsinthedarkness/island-native/releases/download/v$version/SHA256SUMS.txt",
+                    "regex": "$sha256[\\x20\\t]+$basename"
+                }
+            }
+        }
+    }
+}

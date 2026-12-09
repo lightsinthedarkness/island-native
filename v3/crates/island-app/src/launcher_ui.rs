@@ -1,4 +1,5 @@
 use island_core::file_index::{is_file_search_syntax, FrecencyStore};
+use island_core::i18n::AppLanguage;
 use island_core::launcher_index::{
     search_launcher_v5, IndexedApp, IndexedRemote, IndexedWindow, LauncherCategory, LauncherEntry,
     RemoteKind,
@@ -104,6 +105,7 @@ impl LauncherWindowHost {
         tiling_layout: TileLayout,
         theme: CustomTheme,
         accent_hex: String,
+        language: AppLanguage,
     ) -> Option<Self> {
         let screen = get_primary_screen_info();
         let scale = screen.dpi_scale.max(0.5);
@@ -162,6 +164,7 @@ impl LauncherWindowHost {
             tiling_layout,
             theme,
             accent_hex,
+            language,
             ..Default::default()
         };
         let last_indexed_count = file_index.indexed_count();
@@ -246,7 +249,11 @@ impl LauncherWindowHost {
             if !self.hits.refresh_index_btn.is_empty() && self.hits.refresh_index_btn.contains(x, y)
             {
                 self.file_index.trigger_rebuild();
-                self.view.file_status_badge = "Mengindeks drive…".into();
+                self.view.file_status_badge = self
+                    .view
+                    .language
+                    .tr("Mengindeks drive…", "Indexing drives…")
+                    .into();
                 dirty = true;
                 handled = true;
             }
@@ -386,7 +393,11 @@ impl LauncherWindowHost {
             if ctrl && vk == 0x52 {
                 // Ctrl+R: rebuild whole-drive file index
                 self.file_index.trigger_rebuild();
-                self.view.file_status_badge = "Mengindeks drive…".into();
+                self.view.file_status_badge = self
+                    .view
+                    .language
+                    .tr("Mengindeks drive…", "Indexing drives…")
+                    .into();
                 dirty = true;
                 continue;
             }
@@ -505,7 +516,11 @@ impl LauncherWindowHost {
                 "File".into()
             },
             parent_dir,
-            lines: vec!["Memuat pratinjau…".into()],
+            lines: vec![self
+                .view
+                .language
+                .tr("Memuat pratinjau…", "Loading preview…")
+                .into()],
             image_bytes: None,
             image_dims: None,
         });
@@ -540,16 +555,26 @@ impl LauncherWindowHost {
         };
 
         let count = self.file_index.indexed_count();
+        let lang = self.view.language;
         self.view.file_status_badge = if self.file_index.is_building() && count == 0 {
-            "Mengindeks drive…".into()
+            lang.tr("Mengindeks drive…", "Indexing drives…").into()
         } else if self.file_index.is_building() {
-            "Mengindeks ulang…".into()
+            lang.tr("Mengindeks ulang…", "Re-indexing…").into()
         } else if engine == "Arke IPC" && !file_hits.is_empty() {
             format!("Arke IPC · {:.1} ms", lat_ms)
         } else if should_search_files && !q_trim.is_empty() && count > 0 {
-            format!("{} file · {:.1} ms", format_compact_count(count), lat_ms)
+            format!(
+                "{} {} · {:.1} ms",
+                format_compact_count(count),
+                lang.tr("file", "files"),
+                lat_ms
+            )
         } else if count > 0 {
-            format!("{} file siap", format_compact_count(count))
+            format!(
+                "{} {}",
+                format_compact_count(count),
+                lang.tr("file siap", "files ready")
+            )
         } else {
             String::new()
         };

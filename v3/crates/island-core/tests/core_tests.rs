@@ -1720,4 +1720,26 @@ fn compact_file_index_filters_frecency_and_launcher_v5() {
     let slash_q = idx2.search("ext:pdf in:c:/program", now, None, 3);
     assert_eq!(slash_q.len(), 3);
     assert_eq!(slash_q[0].name, "doc-24.pdf");
+
+    // 9. Go-Global EN/ID i18n deserialization, loose parsing & backward compatibility
+    use island_core::i18n::AppLanguage;
+    assert_eq!(AppLanguage::default(), AppLanguage::Id);
+    assert_eq!(AppLanguage::from_str_loose("en-US"), Some(AppLanguage::En));
+    assert_eq!(AppLanguage::from_str_loose("en_US"), Some(AppLanguage::En));
+    assert_eq!(AppLanguage::from_str_loose("id_ID"), Some(AppLanguage::Id));
+    assert_eq!(AppLanguage::from_str_loose("English"), Some(AppLanguage::En));
+    assert_eq!(AppLanguage::from_str_loose("id"), Some(AppLanguage::Id));
+    assert_eq!(AppLanguage::from_str_loose("fr"), None);
+    assert_eq!(AppLanguage::En.tr("Hapus Semua", "Clear All"), "Clear All");
+    assert_eq!(AppLanguage::Id.tr("Hapus Semua", "Clear All"), "Hapus Semua");
+    assert_eq!(serde_json::to_string(&AppLanguage::En).unwrap(), "\"en\"");
+    assert_eq!(serde_json::to_string(&AppLanguage::Id).unwrap(), "\"id\"");
+    let parsed_en: AppSettings = serde_json::from_str(r#"{"Language":"en"}"#).unwrap();
+    assert_eq!(parsed_en.language, AppLanguage::En);
+    let parsed_int: AppSettings = serde_json::from_str(r#"{"Language":1}"#).unwrap();
+    assert_eq!(parsed_int.language, AppLanguage::En);
+    let parsed_unknown: AppSettings = serde_json::from_str(r#"{"Language":"xx"}"#).unwrap();
+    assert_eq!(parsed_unknown.language, AppLanguage::Id);
+    let parsed_legacy: AppSettings = serde_json::from_str(r##"{"AccentHex":"#0A84FF"}"##).unwrap();
+    assert_eq!(parsed_legacy.language, AppLanguage::Id);
 }

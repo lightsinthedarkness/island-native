@@ -554,3 +554,16 @@
   - `--render-test`: `RENDER_EXIT=0`; visually verified `v3-26-panel-tray-notifs.png` (clean alignment of `Hapus Semua`, `14`, `Balas`, `×`).
   - `--smoke-services`: `SMOKE_EXIT=0`, `E2E_UI_CHECK: ok=true notes=[]`, `SMOKE_FAILED=0`.
   - `deploy.ps1 -SkipBuild`: deployed to `%LOCALAPPDATA%\IslandNative\v3\` (`td\` intact 1 file, `v2\` rollback intact).
+
+
+## 2026-12-09 — Fase 3: Go-Global EN/ID i18n, Integration & System-Changes Docs, Scoop Manifest & Attested CI Size-Budget Pipeline
+- **Implemented:**
+  - **Go-Global Bilingual Core (`v3/crates/island-core/src/i18n.rs`, `settings.rs`):** Added zero-allocation `AppLanguage::{Id, En}` (`tr()`, loose locale parser supporting `en-US`/`en_US`/`id_ID`, serde backward-compat default `Id`) wired live into Settings (`Settings → System` language selector + window title + sidebar/footer/Tab 5), Notch panel tab bar, Tray Inbox, Agent Approval buttons (`Allow` / `Always (Session)` / `Deny`), Atelier Lens chrome, and `--cli lang-en` / `--cli lang-id` / `--cli lang <en|id>` (syncing open Settings window immediately).
+  - **Public Docs & Packaging:** Added [`docs/integration.md`](../docs/integration.md) (Named Pipe Live Activity & AI Approval JSON API, `--cli` table, Arke `WM_COPYDATA` `0x454B5241` IPC bridge), [`docs/system-changes.md`](../docs/system-changes.md) (complete OS files/registry/taskbar/privacy transparency guide), [`packaging/scoop/island-native.json`](../packaging/scoop/island-native.json) (Scoop manifest template with `SHA256SUMS.txt` autoupdate regex), updated [`README.md`](../README.md) with v4.1 file-search screenshot (`docs/screenshots/atelier-lens-files.png`), and disclosed `ipapi.co` weather lookup.
+  - **CI & Attested Release Pipeline:** Added [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) (`dtolnay/rust-toolchain@master` GNU toolchain, `cargo test --workspace --release`, `cargo build --workspace --release`, and EXE size budget gate `IslandNativeV3.exe <= 6 MB` / `IslandNativeTg.exe <= 1 MB`) and upgraded [`.github/workflows/release.yml`](../.github/workflows/release.yml) with the same size budget gate and GitHub Build Provenance Attestation (`actions/attest-build-provenance@v2`).
+- **Independent Code Review (`Fase 3 Go-Global & CI Reviewer`):** Resolved all 2 High, 4 Medium, and 3 Low findings before final build.
+- **Observed Verification:**
+  - `cargo build --workspace --release`: **0 errors, 0 warnings** (`IslandNativeV3.exe` = **4.14 MB** `<= 6 MB`, `IslandNativeTg.exe` = **0.49 MB** `<= 1 MB`).
+  - `cargo test --workspace --release`: **42 passed, 0 failed** (including `AppLanguage` serde/roundtrip/POSIX/fallback assertions).
+  - `--render-test`: `RENDER_EXIT=0` (**47/47 PNGs**); `--smoke-services`: `SMOKE_EXIT=0`, `E2E_UI_CHECK: ok=true notes=[]`, `SMOKE_FAILED=0`.
+  - `deploy.ps1 -SkipBuild`: deployed cleanly (`td\` intact 1 file, `v2\` rollback intact).

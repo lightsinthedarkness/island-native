@@ -5,6 +5,7 @@ use crate::d2d::{
 use crate::services::file_index_svc::FileQuickPreview;
 use crate::text_input::TextInputState;
 use island_core::geometry::RectF;
+use island_core::i18n::AppLanguage;
 use island_core::launcher_index::{LauncherCategory, LauncherEntry};
 use island_core::theme::CustomTheme;
 use island_core::tiling::TileLayout;
@@ -35,6 +36,7 @@ pub struct LauncherViewState {
     pub accent_hex: String,
     pub file_status_badge: String,
     pub file_preview: Option<FileQuickPreview>,
+    pub language: AppLanguage,
 }
 
 impl Default for LauncherViewState {
@@ -51,6 +53,7 @@ impl Default for LauncherViewState {
             accent_hex: "#38BDF8".into(),
             file_status_badge: String::new(),
             file_preview: None,
+            language: AppLanguage::Id,
         }
     }
 }
@@ -101,12 +104,16 @@ pub fn draw_launcher_frame(
         panel.right - 130.0,
         search_top + search_h,
     );
+    let lang = v.language;
     if v.input.text.is_empty() {
         ctx.draw_text(
             rt,
-            "Cari file (f / ext:pdf), jendela (@), RDP/SSH, '+ Obsidian', '> cmd'…",
+            lang.tr(
+                "Cari file (ext:pdf), jendela (@), SSH/RDP, '+ note', '> cmd'…",
+                "Search files (ext:pdf), windows (@), SSH/RDP, '+ note', '> cmd'…",
+            ),
             text_r,
-            13.6,
+            13.0,
             false,
             color_rgba(148, 163, 184, 0.72),
             ALIGN_LEFT,
@@ -185,9 +192,16 @@ pub fn draw_launcher_frame(
         None,
     );
 
-    // Filter tabs row (Semua | File | Jendela | Remote | Aplikasi | Sistem) + live File Index badge
+    // Filter tabs row + live File Index badge
     let tab_y = sep_y + 10.0;
-    let tabs = ["Semua", "File", "Jendela", "Remote", "Aplikasi", "Sistem"];
+    let tabs = [
+        lang.tr("Semua", "All"),
+        lang.tr("File", "Files"),
+        lang.tr("Jendela", "Windows"),
+        "Remote",
+        lang.tr("Aplikasi", "Apps"),
+        lang.tr("Sistem", "System"),
+    ];
     let mut tx = panel.left + 18.0;
     for (idx, lbl) in tabs.iter().enumerate() {
         let tw = (ctx.measure_text_width(lbl, 10.8, true) + 18.0).max(46.0);
@@ -264,7 +278,10 @@ pub fn draw_launcher_frame(
     if v.results.is_empty() {
         ctx.draw_text(
             rt,
-            "Tidak ada hasil cocok — ketik '> perintah' untuk shell",
+            lang.tr(
+                "Tidak ada hasil cocok — ketik '> perintah' untuk shell",
+                "No matches — type '> command' to run shell",
+            ),
             RectF::new(panel.left + 20.0, body_top + 40.0, split_x - 16.0, body_top + 72.0),
             12.0,
             false,
@@ -487,24 +504,24 @@ pub fn draw_launcher_frame(
         .unwrap_or(false);
     let chips: [(&str, &str, bool); 4] = if selected_is_dir {
         [
-            ("Buka (Enter)", "file:open", true),
-            ("Buka Folder", "file:reveal", false),
-            ("Cari di Dalam", "file:in_dir", false),
-            ("Salin Path", "file:copy_path", false),
+            (lang.tr("Buka (Enter)", "Open (Enter)"), "file:open", true),
+            (lang.tr("Buka Folder", "Show Folder"), "file:reveal", false),
+            (lang.tr("Cari di Dalam", "Search Inside"), "file:in_dir", false),
+            (lang.tr("Salin Path", "Copy Path"), "file:copy_path", false),
         ]
     } else if selected_is_fs {
         [
-            ("Buka (Enter)", "file:open", true),
-            ("Buka Folder", "file:reveal", false),
-            ("Kirim QR", "file:qr", false),
-            ("Salin Path", "file:copy_path", false),
+            (lang.tr("Buka (Enter)", "Open (Enter)"), "file:open", true),
+            (lang.tr("Buka Folder", "Show Folder"), "file:reveal", false),
+            (lang.tr("Kirim QR", "Share QR"), "file:qr", false),
+            (lang.tr("Salin Path", "Copy Path"), "file:copy_path", false),
         ]
     } else {
         [
-            ("Cari File", "tab:files", v.filter_idx == 1),
+            (lang.tr("Cari File", "Find Files"), "tab:files", v.filter_idx == 1),
             ("Remote RDP/SSH", "tab:remote", v.filter_idx == 3),
             ("Screen OCR", "sys:screen_ocr", false),
-            ("Bersihkan Temp", "sys:clean_temp", false),
+            (lang.tr("Bersihkan Temp", "Clean Temp"), "sys:clean_temp", false),
         ]
     };
     for (i, (label, act, highlighted)) in chips.iter().enumerate() {
@@ -558,7 +575,10 @@ pub fn draw_launcher_frame(
     fill_circle(rt, panel.left + 22.0, foot_y + 9.0, 3.0, color_hex(accent, 0.9));
     ctx.draw_text(
         rt,
-        "Enter Buka  ·  Ctrl+Enter Folder  ·  Ctrl+Q QR  ·  Tab Filter  ·  Esc Tutup",
+        lang.tr(
+            "Enter Buka  ·  Ctrl+Enter Folder  ·  Ctrl+Q QR  ·  Tab Filter  ·  Esc Tutup",
+            "Enter Open  ·  Ctrl+Enter Folder  ·  Ctrl+Q QR  ·  Tab Filter  ·  Esc Close",
+        ),
         RectF::new(panel.left + 32.0, foot_y, panel.right - 18.0, foot_y + 18.0),
         10.0,
         false,

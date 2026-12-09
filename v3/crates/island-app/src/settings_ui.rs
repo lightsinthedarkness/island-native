@@ -135,7 +135,11 @@ impl SettingsWindowHost {
             RegisterClassExW(&wc);
 
             let ptr: *mut SettingsShared = &mut *shared;
-            let title = to_wide("Pengaturan — IslandNative v3");
+            let title = to_wide(
+                settings
+                    .language
+                    .tr("Pengaturan — IslandNative v4", "Settings — IslandNative v4"),
+            );
             let hwnd = CreateWindowExW(
                 ex,
                 PCWSTR(cls.as_ptr()),
@@ -193,6 +197,16 @@ impl SettingsWindowHost {
             self.last_td_ready = td.ready;
             self.repaint(d2d, settings, td);
         }
+    }
+
+    pub fn sync_external_language(
+        &mut self,
+        d2d: &D2dContext,
+        settings: &AppSettings,
+        td: &TdStatusSnapshot,
+    ) {
+        self.original_settings.language = settings.language;
+        self.repaint(d2d, settings, td);
     }
 
     pub fn poll(
@@ -305,6 +319,10 @@ impl SettingsWindowHost {
                     }
                     SettingsAction::ToggleStartWithWindows => {
                         settings.start_with_windows = !settings.start_with_windows;
+                        events.push(SettingsWindowEvent::LiveChanged);
+                    }
+                    SettingsAction::SetLanguage(lang) => {
+                        settings.language = lang;
                         events.push(SettingsWindowEvent::LiveChanged);
                     }
                     SettingsAction::ToggleLoginIntro => {

@@ -443,7 +443,7 @@ pub fn draw_notch_frame(
             draw_command_bar(rt, ctx, main_rect, settings, v, ca, &mut hits)
         }
         IslandSurface::AgentApproval => {
-            draw_agent_approval(rt, ctx, main_rect, v, ca, &mut hits)
+            draw_agent_approval(rt, ctx, main_rect, settings, v, ca, &mut hits)
         }
         _ => draw_idle_pill(rt, ctx, main_rect, settings, v, ca, &mut hits),
     }
@@ -1615,6 +1615,7 @@ fn draw_agent_approval(
     rt: &ID2D1RenderTarget,
     ctx: &D2dContext,
     rect: RectF,
+    settings: &AppSettings,
     v: &NotchViewState,
     ca: f32,
     hits: &mut NotchHitMap,
@@ -1670,14 +1671,15 @@ fn draw_agent_approval(
     hits.approval_always = r_always;
     hits.approval_deny = r_deny;
 
+    let lang = settings.language;
     fill_rounded_rect(rt, r_allow, 12.0, color_rgba(48, 209, 88, 0.24 * ca));
-    ctx.draw_text(rt, "Izinkan", r_allow, 12.5, true, color_rgba(48, 209, 88, ca), ALIGN_CENTER, false);
+    ctx.draw_text(rt, lang.tr("Izinkan", "Allow"), r_allow, 12.5, true, color_rgba(48, 209, 88, ca), ALIGN_CENTER, false);
 
     fill_rounded_rect(rt, r_always, 12.0, color_rgba(10, 132, 255, 0.24 * ca));
-    ctx.draw_text(rt, "Selalu Sesi Ini", r_always, 12.0, true, color_rgba(10, 132, 255, ca), ALIGN_CENTER, false);
+    ctx.draw_text(rt, lang.tr("Selalu Sesi Ini", "Always (Session)"), r_always, 11.8, true, color_rgba(10, 132, 255, ca), ALIGN_CENTER, false);
 
     fill_rounded_rect(rt, r_deny, 12.0, color_rgba(255, 69, 58, 0.22 * ca));
-    ctx.draw_text(rt, "Tolak", r_deny, 12.5, true, color_rgba(255, 69, 58, ca), ALIGN_CENTER, false);
+    ctx.draw_text(rt, lang.tr("Tolak", "Deny"), r_deny, 12.5, true, color_rgba(255, 69, 58, ca), ALIGN_CENTER, false);
 
     // Timeout bar
     let bar_w = (rect.width() - 32.0) * req.progress.clamp(0.0, 1.0);
@@ -1693,7 +1695,7 @@ fn draw_panel_tab_bar(
     rt: &ID2D1RenderTarget,
     ctx: &D2dContext,
     rect: RectF,
-    _settings: &AppSettings,
+    settings: &AppSettings,
     current: IslandSurface,
     ca: f32,
     hits: &mut NotchHitMap,
@@ -1707,12 +1709,13 @@ fn draw_panel_tab_bar(
         IslandSurface::TrayPanel => 6,
         _ => 0,
     };
+    let lang = settings.language;
     let tabs: &[(i32, &str, f32)] = &[
         (1, "Media", 52.0),
-        (2, "Sistem", 54.0),
-        (3, "Fokus", 50.0),
+        (2, lang.tr("Sistem", "System"), 54.0),
+        (3, lang.tr("Fokus", "Focus"), 50.0),
         (4, "Shelf", 48.0),
-        (5, "Kalender", 66.0),
+        (5, lang.tr("Kalender", "Calendar"), 66.0),
         (6, "Tray", 46.0),
     ];
 

@@ -6,6 +6,7 @@ use crate::services::td_ipc::{is_tdjson_installed, TdStatusSnapshot};
 use crate::text_input::TextInputState;
 use island_core::fft::build_qr_matrix;
 use island_core::geometry::RectF;
+use island_core::i18n::AppLanguage;
 use island_core::settings::{
     AppSettings, BotMascotStyle, DockBehaviorMode, NotchPlacementStyle, VisualThemeStyle,
 };
@@ -52,6 +53,7 @@ pub enum SettingsAction {
     ToggleDeviceAlerts,
     ToggleSfx,
     ToggleStartWithWindows,
+    SetLanguage(AppLanguage),
     ToggleLoginIntro,
     ToggleAutoStudioLock,
     ToggleTiling,
@@ -84,7 +86,7 @@ pub struct SettingsHitMap {
     pub spring_slider: RectF,
 }
 
-/// Draw the macOS Sequoia / Windows 11 Mica Dark Settings Window (760×540 DIP).
+/// Draw the macOS Sequoia / Windows 11 Mica Dark Settings Window (760×596 DIP).
 pub fn draw_settings_frame(
     rt: &ID2D1RenderTarget,
     ctx: &D2dContext,
@@ -143,13 +145,14 @@ pub fn draw_settings_frame(
     );
 
     // 7 Sidebar navigation items
+    let lang = settings.language;
     let navs = [
-        ("\u{E790}", "Tampilan"),
+        ("\u{E790}", lang.tr("Tampilan", "Appearance")),
         ("\u{E7F4}", "Notch"),
         ("\u{E737}", "Dock"),
         ("\u{F0E2}", "Atelier & Tiling"),
-        ("\u{EA8F}", "Notifikasi & Bot"),
-        ("\u{E713}", "Sistem"),
+        ("\u{EA8F}", lang.tr("Notifikasi & Bot", "Alerts & Bot")),
+        ("\u{E713}", lang.tr("Sistem", "System")),
         ("\u{E8BD}", "Telegram"),
     ];
     let mut ny = 74.0_f32;
@@ -192,7 +195,7 @@ pub fn draw_settings_frame(
     // Sidebar bottom status note
     ctx.draw_text(
         rt,
-        "Perubahan berlaku live",
+        lang.tr("Perubahan berlaku live", "Changes apply live"),
         RectF::new(16.0, h - 34.0, sidebar_w - 12.0, h - 14.0),
         10.5,
         false,
@@ -861,34 +864,71 @@ pub fn draw_settings_frame(
             );
         }
 
-        // 5: Sistem
+        // 5: Sistem / System
         5 => {
+            draw_section_label(rt, ctx, cl, cr, y, lang.tr("Bahasa Antarmuka (Go-Global)", "Display Language"));
+            y += 22.0;
+            let lw = (cr - cl - 8.0) * 0.5;
+            for (i, lopt) in [AppLanguage::Id, AppLanguage::En].iter().enumerate() {
+                let lr = RectF::new(cl + i as f32 * (lw + 8.0), y, cl + i as f32 * (lw + 8.0) + lw, y + 32.0);
+                hits.items.push((lr, SettingsAction::SetLanguage(*lopt)));
+                let sel = settings.language == *lopt;
+                fill_rounded_rect(
+                    rt,
+                    lr,
+                    9.0,
+                    if sel { color_hex(accent, 0.28) } else { color_rgba(38, 38, 42, 1.0) },
+                );
+                if sel {
+                    stroke_rounded_rect(rt, lr.inflate(-0.5, -0.5), 9.0, 1.0, color_hex(accent, 0.8));
+                }
+                ctx.draw_text(
+                    rt,
+                    lopt.display_name(),
+                    lr,
+                    11.5,
+                    sel,
+                    if sel { color_rgba(255, 255, 255, 1.0) } else { color_rgba(209, 209, 214, 1.0) },
+                    ALIGN_CENTER,
+                    false,
+                );
+            }
+            y += 42.0;
             y = draw_toggle_row(
                 rt, ctx, cl, cr, y, accent,
-                "Jalankan Otomatis bersama Windows",
-                "Daftar di HKCU Run agar IslandNative v3 aktif saat login",
+                lang.tr("Jalankan Otomatis bersama Windows", "Start Automatically with Windows"),
+                lang.tr(
+                    "Daftar di HKCU Run agar IslandNative v3 aktif saat login",
+                    "Registers HKCU Run so IslandNative starts at sign-in",
+                ),
                 settings.start_with_windows,
                 SettingsAction::ToggleStartWithWindows,
                 &mut hits,
             );
             y = draw_toggle_row(
                 rt, ctx, cl, cr, y, accent,
-                "Intro Login Retro CRT (Startup & Unlock)",
-                "Animasi boot CRT singkat (~2 dtk, 0 KB setelah selesai) saat masuk desktop",
+                lang.tr("Intro Login Retro CRT (Startup & Unlock)", "Retro CRT Login Intro (Startup & Unlock)"),
+                lang.tr(
+                    "Animasi boot CRT singkat (~2 dtk, 0 KB setelah selesai) saat masuk desktop",
+                    "Short CRT boot intro (~2s, 0 KB when done) on desktop unlock",
+                ),
                 settings.login_intro_enabled,
                 SettingsAction::ToggleLoginIntro,
                 &mut hits,
             );
             y = draw_toggle_row(
                 rt, ctx, cl, cr, y, accent,
-                "Auto Studio Lock Animasi (5 Menit Idle)",
-                "Aktifkan Studio Lock Screen CRT otomatis saat PC diam 5 menit (Pure Rust)",
+                lang.tr("Auto Studio Lock Animasi (5 Menit Idle)", "Auto Animated Studio Lock (5m Idle)"),
+                lang.tr(
+                    "Aktifkan Studio Lock Screen CRT otomatis saat PC diam 5 menit (Pure Rust)",
+                    "Launch pure-Rust CRT Studio Lock Screen automatically after 5m idle",
+                ),
                 settings.auto_studio_lock_idle_sec > 0,
                 SettingsAction::ToggleAutoStudioLock,
                 &mut hits,
             );
             y += 4.0;
-            draw_section_label(rt, ctx, cl, cr, y, "Uji Notifikasi Live");
+            draw_section_label(rt, ctx, cl, cr, y, lang.tr("Uji Notifikasi Live", "Test Live Notifications"));
             y += 22.0;
             let bw = (cr - cl - 16.0) / 3.0;
             let b1 = RectF::new(cl, y, cl + bw, y + 34.0);
@@ -898,19 +938,19 @@ pub fn draw_settings_frame(
             hits.items.push((b2, SettingsAction::TestBurstNotif));
             hits.items.push((b3, SettingsAction::TestGeneralNotif));
             fill_rounded_rect(rt, b1, 10.0, color_rgba(44, 44, 46, 1.0));
-            ctx.draw_text(rt, "Tes 1 Chat", b1, 11.5, true, color_rgba(242, 242, 247, 1.0), ALIGN_CENTER, false);
+            ctx.draw_text(rt, lang.tr("Tes 1 Chat", "Test 1 Chat"), b1, 11.5, true, color_rgba(242, 242, 247, 1.0), ALIGN_CENTER, false);
             fill_rounded_rect(rt, b2, 10.0, color_hex(accent, 0.24));
             stroke_rounded_rect(rt, b2, 10.0, 1.0, color_hex(accent, 0.55));
-            ctx.draw_text(rt, "Tes Burst 3 Chat", b2, 11.5, true, color_hex(accent, 1.0), ALIGN_CENTER, false);
+            ctx.draw_text(rt, lang.tr("Tes Burst 3 Chat", "Test 3-Chat Burst"), b2, 11.5, true, color_hex(accent, 1.0), ALIGN_CENTER, false);
             fill_rounded_rect(rt, b3, 10.0, color_rgba(44, 44, 46, 1.0));
-            ctx.draw_text(rt, "Tes Umum", b3, 11.5, true, color_rgba(242, 242, 247, 1.0), ALIGN_CENTER, false);
-            y += 44.0;
+            ctx.draw_text(rt, lang.tr("Tes Umum", "Test Alert"), b3, 11.5, true, color_rgba(242, 242, 247, 1.0), ALIGN_CENTER, false);
+            y += 42.0;
 
-            let info = RectF::new(cl, y, cr, (y + 92.0).min(h - 68.0));
+            let info = RectF::new(cl, y, cr, (y + 84.0).min(h - 68.0));
             fill_rounded_rect(rt, info, 12.0, color_rgba(34, 34, 38, 1.0));
             ctx.draw_text(
                 rt,
-                "IslandNative v3.0 — Native Rust & Direct2D",
+                "IslandNative v4 — Pure Rust & Direct2D",
                 RectF::new(info.left + 14.0, info.top + 8.0, info.right - 14.0, info.top + 26.0),
                 12.5,
                 true,
@@ -920,9 +960,12 @@ pub fn draw_settings_frame(
             );
             ctx.draw_text_wrapped(
                 rt,
-                "• Ctrl+Alt+L — Studio Lock Screen Animasi · Alt+Space — Atelier Lens\n• Alt+Shift+P / A / C — Pin / Anti-Tidur / Color Picker\n• Ctrl+Alt+Space / T / Q — Command Bar / Taskbar / Keluar",
+                lang.tr(
+                    "• Alt+Space — Atelier Lens (File, App, Remote) · Alt+Shift+O — OCR\n• Ctrl+Alt+L — Studio Lock · Ctrl+Alt+Space / T / Q — Command / Taskbar / Keluar",
+                    "• Alt+Space — Atelier Lens (Files, Apps, Remotes) · Alt+Shift+O — OCR\n• Ctrl+Alt+L — Studio Lock · Ctrl+Alt+Space / T / Q — Command / Taskbar / Quit",
+                ),
                 RectF::new(info.left + 14.0, info.top + 28.0, info.right - 14.0, info.bottom - 6.0),
-                10.5,
+                10.3,
                 false,
                 color_rgba(174, 174, 178, 1.0),
             );
@@ -1107,9 +1150,9 @@ pub fn draw_settings_frame(
     hits.items.push((save_r, SettingsAction::Save));
     hits.items.push((cancel_r, SettingsAction::Cancel));
     fill_rounded_rect(rt, cancel_r, 10.0, color_rgba(44, 44, 46, 1.0));
-    ctx.draw_text(rt, "Batal", cancel_r, 12.5, true, color_rgba(229, 229, 234, 1.0), ALIGN_CENTER, false);
+    ctx.draw_text(rt, lang.tr("Batal", "Cancel"), cancel_r, 12.5, true, color_rgba(229, 229, 234, 1.0), ALIGN_CENTER, false);
     fill_rounded_rect(rt, save_r, 10.0, color_hex(accent, 1.0));
-    ctx.draw_text(rt, "Simpan", save_r, 12.5, true, color_rgba(255, 255, 255, 1.0), ALIGN_CENTER, false);
+    ctx.draw_text(rt, lang.tr("Simpan", "Save"), save_r, 12.5, true, color_rgba(255, 255, 255, 1.0), ALIGN_CENTER, false);
 
     hits
 }

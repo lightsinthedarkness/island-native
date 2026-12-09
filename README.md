@@ -1,8 +1,8 @@
-# IslandNative v4.0
+# IslandNative v4.1
 
-A lightweight **Windows 11 Dynamic Island, Running-Apps Glass Dock, Single-Screen Ops Hub, Diegetic Desktop Workspace, and Animated Studio Lock Screen** written in **Pure Rust** (`Win32` + `Direct2D` + `DirectWrite` + `WinRT` + `CoreAudio`).
+A lightweight **Windows 11 Dynamic Island, Running-Apps Glass Dock, Instant Whole-Drive File Launcher (`Atelier Lens`), Single-Screen Ops Hub, Diegetic Desktop Workspace, and Animated Studio Lock Screen** written in **Pure Rust** (`Win32` + `Direct2D` + `DirectWrite` + `WinRT` + `CoreAudio`).
 
-No Electron, no WebView2, no .NET runtime, and no background telemetry.
+No Electron, no WebView2, no .NET runtime, no Admin/UAC prompts, and no background telemetry. Supports **English & Bahasa Indonesia** (`Settings → System` or `--cli lang-en` / `--cli lang-id`).
 
 ---
 
@@ -56,8 +56,8 @@ No Electron, no WebView2, no .NET runtime, and no background telemetry.
       <sub><b>Calendar, Weather &amp; To-Do</b> — Interactive monthly calendar, Open-Meteo weather &amp; inline task input</sub>
     </td>
     <td width="50%" align="center">
-      <img src="docs/screenshots/atelier-lens.png" alt="Atelier Lens v4 Fuzzy Launcher and Remote Switcher" /><br />
-      <sub><b>Atelier Lens v4 (<code>Alt+Space</code>)</b> — Fuzzy switcher for active Windows (<code>@</code>), <code>.rdp</code> &amp; <code>~/.ssh/config</code> Remotes, Apps, Screen OCR &amp; <code>+</code> Obsidian Quick Capture</sub>
+      <img src="docs/screenshots/atelier-lens-files.png" alt="Atelier Lens Whole-Drive Instant File Search and Async Quick Preview" /><br />
+      <sub><b>Atelier Lens v5 (<code>Alt+Space</code>)</b> — Non-admin whole-drive Compact SoA File Search (<code>ext:</code>, <code>size:</code>, <code>dm:</code>, <code>in:</code>), 14-day Frecency, async Quick Preview, <code>Ctrl+Q</code> AirDrop QR &amp; optional Arke IPC Bridge</sub>
     </td>
   </tr>
 </table>
@@ -84,9 +84,20 @@ No Electron, no WebView2, no .NET runtime, and no background telemetry.
 
 ## 1. Purpose & Core Features
 
-Most desktop shells and Dynamic Island clones on Windows rely on Electron, WebView2, or managed runtimes that consume 200–400 MB of RAM at idle. **IslandNative v4.0** is built from scratch in native Rust to deliver fluid 60 FPS animations, single-screen ops & productivity tools, and a cohesive desktop workspace in a **~4.1 MB** standalone footprint.
+Most desktop shells and Dynamic Island clones on Windows rely on Electron, WebView2, or managed runtimes that consume 200–400 MB of RAM at idle. **IslandNative v4.1** is built from scratch in native Rust to deliver fluid 60 FPS animations, whole-drive instant file search, single-screen ops tools, and a cohesive desktop workspace in a **~4.14 MB** standalone footprint.
 
-### New in v4.0 (Single-Screen Ops & Productivity)
+### New in v4.1 (Arke-Inspired Clean-Room File Engine & Go-Global)
+- **Whole-Drive Compact SoA File Index & Frecency (`Alt+Space` → `Files` tab or `f <query>`)**
+  - Scans all local fixed drives without Admin/UAC using a **16 byte/node** Struct-of-Arrays index + deduplicated UTF-8 string pool + 64-bit ASCII mask.
+  - Supports instant query filters (`ext:pdf`, `size:>10mb`, `dm:today/week/month/year`, `type:dir/file`, quoted `in:"Program Files"`), **14-day exponential-decay Frecency**, async background Quick Preview (blocks `.env`/keys/UNC/cloud placeholders), native Win32 reveal (`Ctrl+Enter`), and 1-keystroke **AirDrop LAN QR** (`Ctrl+Q`).
+  - Automatically bridges queries over `WM_COPYDATA` (`0x454B5241`) when [Arke](https://github.com/Koimsurai/Arke) is running, with seamless fallback to the local index.
+- **Per-Row Delete (`×`) & `Clear All` in Tray Inbox + Full TDLib Unread Sync**
+  - Syncs all unmuted Telegram conversations into the Notch Tray Inbox on startup and real-time, with per-row `×` dismissal and 1-click `Clear All` so notifications never pile up.
+- **Go-Global Bilingual Core Chrome (`EN / ID`) & Developer APIs**
+  - Live toggle between **English** and **Bahasa Indonesia** for Notch panel tabs, Tray Inbox, Agent Approval actions, Atelier Lens, and Settings (`Settings → System` or `--cli lang-en` / `--cli lang-id`).
+  - Documented Named Pipe Live Activity / AI Approval API & CLI automation in [`docs/integration.md`](docs/integration.md) and OS touchpoints in [`docs/system-changes.md`](docs/system-changes.md).
+
+### Single-Screen Ops & Productivity (v4.0)
 - **Remote & VPN Hub + Smart Window Switcher (`Alt+Space`)**
   - Auto-indexes saved `.rdp` files (`Desktop` / `Documents`) and `~/.ssh/config` hosts (`rdp` / `ssh` / `Remote` tab) alongside open application windows (`@` prefix) for instant focus or connection launch.
   - Native `iphlpapi.dll` VPN adapter monitor (zero child-process spawning) showing live **GlobalProtect** & **Tailscale** badges in the Notch, Control Center, and Dock, with connect/disconnect alert pills.
@@ -120,8 +131,8 @@ Measured on Windows 11 x64 (`AMD Ryzen 5 5500U`, 15.4 GB RAM) using [`v3/scripts
 | **Working Set (Idle Avg)** | 226.9 MB | **36.78 MB** (max 38.70 MB) | **−83.8%** |
 | **Private Bytes (Idle Avg)** | 119.5 MB | **7.71 MB** (max 8.36 MB) | **−93.5%** |
 | **Thread Count (Idle Avg)** | 51 threads | **13.9 threads** | **−72.7%** |
-| **Main Executable Size** | ~85+ MB (.NET runtime) | **4.11 MB** (`IslandNativeV3.exe`) | Standalone native |
-| **TDLib Helper Binary** | In-process | **0.47 MB** (`IslandNativeTg.exe`) | Isolated process |
+| **Main Executable Size** | ~85+ MB (.NET runtime) | **4.14 MB** (`IslandNativeV3.exe`) | Standalone native (CI budget ≤ 6 MB) |
+| **TDLib Helper Binary** | In-process | **0.49 MB** (`IslandNativeTg.exe`) | Isolated process (CI budget ≤ 1 MB) |
 | **OCR / Snap Overlay / Lock Screen / Settings (Idle)** | Persistent views | **0 KB** (lazy create & destroy) | Zero idle footprint |
 | **Background Animation CPU (Fullscreen / Battery ≤ 20%)** | Always ticking | **0% CPU** (auto-paused) | Eco-aware |
 
@@ -144,11 +155,14 @@ irm https://raw.githubusercontent.com/lightsinthedarkness/island-native/main/v3/
 ```
 
 ### Option B — Portable ZIP Download
-1. Download `IslandNative-v4.0.0-win64.zip` from the [GitHub Releases](https://github.com/lightsinthedarkness/island-native/releases) page.
+1. Download `IslandNative-v4.1.0-win64.zip` from the [GitHub Releases](https://github.com/lightsinthedarkness/island-native/releases) page.
 2. Extract the archive to any folder.
 3. Run **`Install.cmd`** (registers Start Menu shortcut + auto-start + clean uninstaller), **or** double-click **`IslandNativeV3.exe`** directly for portable mode.
 
-### Option C — Build from Source
+### Option C — Scoop Manifest Template (Portable Package Manager)
+A Scoop manifest template with GitHub Releases `autoupdate` and `SHA256SUMS.txt` regex verification is included at [`packaging/scoop/island-native.json`](packaging/scoop/island-native.json) (its `hash` field is populated from `SHA256SUMS.txt` when cutting a release tag).
+
+### Option D — Build from Source
 Requires Rust (`stable-x86_64-pc-windows-gnu` toolchain):
 
 ```powershell
@@ -182,7 +196,7 @@ Pass `-PurgeData` to also delete local settings and TDLib session files under `%
 
 | Shortcut / Gesture | Action |
 |---|---|
-| `Alt + Space` | Open **Atelier Lens v4** (`@` active windows, `rdp`/`ssh` remotes, `+ <note>` Obsidian capture, apps & commands) |
+| `Alt + Space` | Open **Atelier Lens v5** (Whole-drive file search `f`/`ext:`/`size:`/`dm:`/`in:`, `@` windows, `rdp`/`ssh` remotes, `+ <note>` Obsidian, apps & commands) |
 | `Alt + Shift + O` | **Instant Screen OCR** (drag region → offline WinRT text extraction → clipboard) |
 | `Shift + Drag` (window titlebar) | **Opt-In Glass Snap Zones** (`Left 50%`, `Right 50%`, `Left 60%`, `Right 40%`, `Maximize`) |
 | `Ctrl + Alt + L` | Open Pure Rust Studio Lock Screen |
@@ -200,10 +214,10 @@ Pass `-PurgeData` to also delete local settings and TDLib session files under `%
 ```text
 v3/
 ├── crates/
-│   ├── island-core/   # Pure Rust state machine, springs, geometry, themes, tiling & snap-zone math,
-│   │                  # launcher v4 index (RDP/SSH/Window/Note), VD registry parser, clipboard/OCR helpers (28 tests)
-│   ├── island-win/    # Win32/Direct2D/DirectWrite/WinRT renderer, CoreAudio per-app mixer, SMTC/WASAPI FFT,
-│   │                  # VPN/RAM/Disk ops guard, offline WinRT OCR, Obsidian capture, Virtual Desktops, TDLib IPC (7 tests)
+│   ├── island-core/   # Pure Rust state machine, springs, geometry, i18n (EN/ID), Compact SoA file index & frecency,
+│   │                  # launcher v5 index (Files/RDP/SSH/Window/Note), VD registry parser, clipboard/OCR helpers (30 tests)
+│   ├── island-win/    # Win32/Direct2D/DirectWrite/WinRT renderer, non-admin whole-drive indexer & Arke IPC bridge,
+│   │                  # CoreAudio per-app mixer, SMTC/WASAPI FFT, VPN/RAM/Disk guard, offline OCR, TDLib IPC (10 tests)
 │   ├── island-app/    # IslandNativeV3.exe — Notch, Dock, Desktop Widgets/Notes/Animations,
 │   │                  # Studio Lock Screen, Atelier Lens, OCR & Snap Glass overlays, Settings UI
 │   └── island-tg/     # IslandNativeTg.exe — isolated TDLib JSON-line helper process
@@ -214,9 +228,9 @@ v3/
 
 ## 6. Privacy, Security & Verification
 
-- **Local-First & Zero Telemetry:** All settings (`%LOCALAPPDATA%\IslandNative\v3-settings.json`), custom wallpapers, clipboard image cache, and Telegram TDLib sessions (`%LOCALAPPDATA%\IslandNative\td\`) stay strictly on your local machine. Network calls are limited to optional weather (`api.open-meteo.com`), synced song lyrics (`lrclib.net`), and Telegram servers if you sign in.
-- **Automated Secret Protection:** Protected by `.gitignore`, local `gitleaks` pre-commit hooks ([`.pre-commit-config.yaml`](.pre-commit-config.yaml)), CI secret scanning ([`secret-scan.yml`](.github/workflows/secret-scan.yml)), and GitHub Secret Scanning Push Protection.
-- **Reproducible Releases:** Release archives are built cleanly from source via [`.github/workflows/release.yml`](.github/workflows/release.yml) and published with `SHA256SUMS.txt`.
+- **Local-First & Zero Telemetry:** All settings (`%LOCALAPPDATA%\IslandNative\v3-settings.json`), frecency cache, custom wallpapers, clipboard image cache, and Telegram TDLib sessions (`%LOCALAPPDATA%\IslandNative\td\`) stay strictly on your local machine. Network calls are limited to optional weather (`api.open-meteo.com` + `ipapi.co` IP city lookup), synced song lyrics (`lrclib.net`), and Telegram servers if you sign in.
+- **Automated Secret Protection & Transparency:** Protected by `.gitignore`, local `gitleaks` pre-commit hooks ([`.pre-commit-config.yaml`](.pre-commit-config.yaml)), CI build/test/size-budget checks ([`ci.yml`](.github/workflows/ci.yml)), CI secret scanning ([`secret-scan.yml`](.github/workflows/secret-scan.yml)), and GitHub Secret Scanning Push Protection. See [`docs/system-changes.md`](docs/system-changes.md) for every Windows touchpoint and [`docs/integration.md`](docs/integration.md) for the Named Pipe / CLI / Arke IPC APIs.
+- **Reproducible Attested Releases:** Release archives are built cleanly from source via [`.github/workflows/release.yml`](.github/workflows/release.yml) with `SHA256SUMS.txt` and GitHub Build Provenance Attestation (`actions/attest-build-provenance`).
 
 ---
 

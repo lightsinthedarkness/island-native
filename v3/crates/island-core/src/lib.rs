@@ -6,6 +6,7 @@ pub mod desktop_notes;
 pub mod fft;
 pub mod file_index;
 pub mod geometry;
+pub mod i18n;
 pub mod launcher_index;
 pub mod motion;
 pub mod parsers;

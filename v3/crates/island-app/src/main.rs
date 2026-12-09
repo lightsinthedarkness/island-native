@@ -151,6 +151,8 @@ const CLI_AWAKE: usize = 12;
 const CLI_COLOR_PICK: usize = 13;
 const CLI_LOCK_SCREEN: usize = 14;
 const CLI_LOGIN_INTRO: usize = 15;
+const CLI_LANG_ID: usize = 16;
+const CLI_LANG_EN: usize = 17;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveField {
@@ -2322,6 +2324,7 @@ impl AppState {
             self.settings.tiling_layout,
             theme,
             self.settings.accent_hex.clone(),
+            self.settings.language,
         );
     }
 
@@ -3547,6 +3550,24 @@ unsafe extern "system" fn wnd_proc(
                         .lock_screen
                         .open_login_intro(&state.data_dir, true, custom_wp.as_deref());
                 }
+                CLI_LANG_ID => {
+                    state.settings.language = island_core::i18n::AppLanguage::Id;
+                    let _ = state.settings.save_to(&state.settings_path);
+                    if let Some(sw) = &mut state.settings_win {
+                        sw.sync_external_language(&state.d2d, &state.settings, &state.td_status);
+                    }
+                    state.dirty = true;
+                    state.render_now();
+                }
+                CLI_LANG_EN => {
+                    state.settings.language = island_core::i18n::AppLanguage::En;
+                    let _ = state.settings.save_to(&state.settings_path);
+                    if let Some(sw) = &mut state.settings_win {
+                        sw.sync_external_language(&state.d2d, &state.settings, &state.td_status);
+                    }
+                    state.dirty = true;
+                    state.render_now();
+                }
                 _ => {}
             }
             LRESULT(0)
@@ -4030,6 +4051,13 @@ fn dispatch_cli_command(cmd: &str, arg: &str) -> i32 {
         "pin-top" | "pin" => CLI_PIN_TOP,
         "awake" | "caffeine" => CLI_AWAKE,
         "color-pick" | "color" => CLI_COLOR_PICK,
+        "lang-id" => CLI_LANG_ID,
+        "lang-en" => CLI_LANG_EN,
+        "lang" => match island_core::i18n::AppLanguage::from_str_loose(arg) {
+            Some(island_core::i18n::AppLanguage::Id) => CLI_LANG_ID,
+            Some(island_core::i18n::AppLanguage::En) => CLI_LANG_EN,
+            None => return 2,
+        },
         "quit" | "exit" => CLI_QUIT,
         _ => return 2,
     };

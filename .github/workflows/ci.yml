@@ -1,0 +1,57 @@
+name: CI — Build, Tests & Size Budget
+
+on:
+  push:
+    branches: ["main", "master"]
+  pull_request:
+    branches: ["main", "master"]
+
+permissions:
+  contents: read
+
+jobs:
+  rust-ci-win64:
+    name: Build, Test & EXE Size Budget (win64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust GNU toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          targets: x86_64-pc-windows-gnu
+          toolchain: stable-x86_64-pc-windows-gnu
+
+      - name: Cache Cargo registry & target
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: v3 -> target
+
+      - name: Run workspace release tests
+        working-directory: v3
+        shell: pwsh
+        run: cargo test --workspace --release
+
+      - name: Build optimized release binaries
+        working-directory: v3
+        shell: pwsh
+        run: cargo build --workspace --release
+
+      - name: Enforce EXE Size Budget Gate
+        shell: pwsh
+        run: |
+          $mainExe = Get-Item "v3/target/release/IslandNativeV3.exe"
+          $tgExe   = Get-Item "v3/target/release/IslandNativeTg.exe"
+          $mainMb  = [math]::Round($mainExe.Length / 1MB, 2)
+          $tgMb    = [math]::Round($tgExe.Length / 1MB, 2)
+          Write-Host "IslandNativeV3.exe: $mainMb MB ($($mainExe.Length) bytes) [budget <= 6.00 MB]"
+          Write-Host "IslandNativeTg.exe: $tgMb MB ($($tgExe.Length) bytes) [budget <= 1.00 MB]"
+          if ($mainExe.Length -gt 6MB) {
+            Write-Error "EXE size budget exceeded: IslandNativeV3.exe is $mainMb MB (> 6.00 MB)"
+            exit 1
+          }
+          if ($tgExe.Length -gt 1MB) {
+            Write-Error "EXE size budget exceeded: IslandNativeTg.exe is $tgMb MB (> 1.00 MB)"
+            exit 1
+          }

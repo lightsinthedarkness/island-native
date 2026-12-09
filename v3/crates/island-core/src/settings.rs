@@ -1,3 +1,4 @@
+use crate::i18n::AppLanguage;
 use crate::tiling::TileLayout;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::fs;
@@ -207,6 +208,7 @@ pub struct AppSettings {
     pub auto_studio_lock_idle_sec: u32,
     pub pinned_note_paths: Vec<String>,
     pub custom_wallpaper_path: String,
+    pub language: AppLanguage,
 }
 
 impl Default for AppSettings {
@@ -267,6 +269,7 @@ impl Default for AppSettings {
             auto_studio_lock_idle_sec: 0,
             pinned_note_paths: Vec::new(),
             custom_wallpaper_path: String::new(),
+            language: AppLanguage::Id,
         }
     }
 }

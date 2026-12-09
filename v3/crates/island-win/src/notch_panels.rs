@@ -1603,6 +1603,7 @@ pub fn draw_tray_panel(
     hits: &mut NotchHitMap,
 ) {
     let accent_hex = &settings.palette().accent_hex;
+    let lang = settings.language;
     let top_y = rect.top + 10.0;
 
     let tab_n = RectF::new(rect.left + 16.0, top_y, rect.left + 144.0, top_y + 24.0);
@@ -1611,9 +1612,9 @@ pub fn draw_tray_panel(
     hits.tray_tab_icons = tab_i;
 
     let tab_n_label = if v.unread_chat_count > 0 {
-        format!("Inbox Chat ({})", v.unread_chat_count)
+        format!("{} ({})", lang.tr("Inbox Chat", "Chat Inbox"), v.unread_chat_count)
     } else {
-        format!("Notifikasi ({})", v.notif_history.len())
+        format!("{} ({})", lang.tr("Notifikasi", "Notifications"), v.notif_history.len())
     };
     fill_rounded_rect(
         rt,
@@ -1648,19 +1649,19 @@ pub fn draw_tray_panel(
     );
 
     fill_rounded_rect(rt, tab_i, 12.0, if v.tray_show_icons { color_rgba(44, 44, 46, ca) } else { color_rgba(28, 28, 30, ca) });
-    ctx.draw_text(rt, &format!("Ikon Tray ({})", v.tray_icons.len()), tab_i, 11.0, v.tray_show_icons, color_rgba(255, 255, 255, ca), ALIGN_CENTER, true);
+    ctx.draw_text(rt, &format!("{} ({})", lang.tr("Ikon Tray", "Tray Icons"), v.tray_icons.len()), tab_i, 11.0, v.tray_show_icons, color_rgba(255, 255, 255, ca), ALIGN_CENTER, true);
 
     if !v.tray_show_icons && (!v.unread_inbox.is_empty() || !v.notif_history.is_empty()) {
         let clear_r = RectF::new(rect.right - 98.0, top_y, rect.right - 16.0, top_y + 24.0);
         hits.tray_clear_all = clear_r;
         fill_rounded_rect(rt, clear_r, 12.0, color_rgba(255, 69, 58, 0.16 * ca));
         stroke_rounded_rect(rt, clear_r, 12.0, 0.8, color_rgba(255, 69, 58, 0.45 * ca));
-        ctx.draw_text(rt, "Hapus Semua", clear_r, 10.5, true, color_rgba(255, 138, 128, ca), ALIGN_CENTER, false);
+        ctx.draw_text(rt, lang.tr("Hapus Semua", "Clear All"), clear_r, 10.5, true, color_rgba(255, 138, 128, ca), ALIGN_CENTER, false);
     } else {
         let ref_r = RectF::new(rect.right - 84.0, top_y, rect.right - 16.0, top_y + 24.0);
         hits.tray_refresh = ref_r;
         fill_rounded_rect(rt, ref_r, 12.0, color_hex(accent_hex, 0.22 * ca));
-        ctx.draw_text(rt, "Segarkan", ref_r, 11.0, true, color_hex(accent_hex, ca), ALIGN_CENTER, false);
+        ctx.draw_text(rt, lang.tr("Segarkan", "Refresh"), ref_r, 11.0, true, color_hex(accent_hex, ca), ALIGN_CENTER, false);
     }
 
     let mut y = top_y + 32.0;
@@ -1668,7 +1669,7 @@ pub fn draw_tray_panel(
         if v.unread_inbox.is_empty() && v.notif_history.is_empty() {
             ctx.draw_text(
                 rt,
-                "Belum ada notifikasi masuk",
+                lang.tr("Belum ada notifikasi masuk", "No notifications yet"),
                 RectF::new(rect.left + 16.0, y + 36.0, rect.right - 16.0, y + 66.0),
                 12.0,
                 false,
@@ -1751,7 +1752,7 @@ pub fn draw_tray_panel(
 
             fill_rounded_rect(rt, reply_r, 8.0, color_hex(&n.accent_hex, 0.28 * ca));
             stroke_rounded_rect(rt, reply_r, 8.0, 0.8, color_hex(&n.accent_hex, 0.62 * ca));
-            ctx.draw_text(rt, "Balas", reply_r, 10.0, true, color_rgba(255, 255, 255, ca), ALIGN_CENTER, false);
+            ctx.draw_text(rt, lang.tr("Balas", "Reply"), reply_r, 10.0, true, color_rgba(255, 255, 255, ca), ALIGN_CENTER, false);
 
             fill_rounded_rect(rt, del_r, 7.0, color_rgba(255, 69, 58, 0.14 * ca));
             stroke_rounded_rect(rt, del_r, 7.0, 0.75, color_rgba(255, 69, 58, 0.36 * ca));
@@ -1782,7 +1783,7 @@ pub fn draw_tray_panel(
                 hits.tray_notif_rects.push((idx, RectF::new(row.left, row.top, reply_r.left - 4.0, row.bottom)));
                 fill_rounded_rect(rt, row, 10.0, color_rgba(28, 28, 30, ca));
                 fill_rounded_rect(rt, reply_r, 8.0, color_rgba(44, 44, 46, ca));
-                ctx.draw_text(rt, "Balas", reply_r, 9.8, true, color_rgba(229, 229, 234, ca), ALIGN_CENTER, false);
+                ctx.draw_text(rt, lang.tr("Balas", "Reply"), reply_r, 9.8, true, color_rgba(229, 229, 234, ca), ALIGN_CENTER, false);
                 reply_r.left - 8.0
             } else {
                 hits.tray_notif_rects.push((idx, RectF::new(row.left, row.top, del_r.left - 4.0, row.bottom)));
