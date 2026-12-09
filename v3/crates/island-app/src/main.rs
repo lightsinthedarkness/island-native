@@ -67,8 +67,8 @@ use island_win::services::workspace_ops::{
 };
 use island_win::services::{ServiceCommand, ServiceRuntime, WM_SERVICE_UPDATE};
 use island_win::system::{
-    get_cursor_pos_px, get_local_date_ymd, get_local_time_hhmm, get_power_snapshot,
-    get_primary_screen_info, get_system_idle_seconds, get_window_dpi_scale,
+    activate_window_for_typing, get_cursor_pos_px, get_local_date_ymd, get_local_time_hhmm,
+    get_power_snapshot, get_primary_screen_info, get_system_idle_seconds, get_window_dpi_scale,
     init_ui_thread_environment, is_foreground_fullscreen, is_left_mouse_button_down, is_v2_running,
     now_unix_ms, read_clipboard_text, set_window_click_through, set_window_no_activate,
     show_warning_box, to_wide, write_clipboard_text, SingleInstanceGuard,
@@ -98,15 +98,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos,
-    GetMessageW, GetWindowLongPtrW, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage,
-    RegisterClassExW,
-    SetForegroundWindow, SetTimer, SetWindowLongPtrW, ShowWindow, TranslateMessage, CREATESTRUCTW,
-    GWLP_USERDATA, IDC_ARROW, MSG, SW_HIDE, SW_SHOWNOACTIVATE, WA_INACTIVE, WM_ACTIVATE, WM_APP,
-    WM_CHAR, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ENDSESSION,
-    WM_HOTKEY, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEWHEEL, WM_NCCREATE,
-    WM_QUERYENDSESSION, WM_RBUTTONUP, WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WTS_SESSION_LOGON,
-    WTS_SESSION_UNLOCK,
+    GetMessagePos, GetMessageW, GetWindowLongPtrW, KillTimer, LoadCursorW, PostMessageW,
+    PostQuitMessage, RegisterClassExW, SetTimer, SetWindowLongPtrW, ShowWindow, TranslateMessage,
+    CREATESTRUCTW, GWLP_USERDATA, IDC_ARROW, MA_ACTIVATE, MA_NOACTIVATE, MSG, SW_HIDE,
+    SW_SHOWNOACTIVATE, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_CREATE, WM_DESTROY,
+    WM_DPICHANGED, WM_DROPFILES, WM_ENDSESSION, WM_HOTKEY, WM_KEYDOWN, WM_KILLFOCUS,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEWHEEL, WM_NCCREATE, WM_QUERYENDSESSION,
+    WM_RBUTTONUP, WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WTS_SESSION_LOGON, WTS_SESSION_UNLOCK,
 };
 
 const CANVAS_W_DIP: u32 = 540;
@@ -130,6 +129,7 @@ const HK_COLOR_PICK: i32 = 9013;
 const HK_LOCK_SCREEN: i32 = 9014;
 const HK_SCREEN_OCR: i32 = 9015;
 
+const WM_ACTIVATE_FOR_TYPING: u32 = WM_APP + 21;
 const WM_CLI_COMMAND: u32 = WM_APP + 88;
 const CLI_TILE_TOGGLE: usize = 1;
 const CLI_TILE_BSP: usize = 2;
@@ -298,7 +298,7 @@ impl AppState {
             return;
         };
         let now_ms = now_unix_ms();
-        let (pending_notifs, pending_huds, pending_alerts) = {
+        let (pending_notifs, pending_huds, pending_alerts, pending_reply_errors) = {
             let Ok(mut st) = svc.shared.lock() else {
                 return;
             };
@@ -346,6 +346,7 @@ impl AppState {
                 std::mem::take(&mut st.pending_notifs),
                 std::mem::take(&mut st.pending_huds),
                 std::mem::take(&mut st.pending_alerts),
+                std::mem::take(&mut st.pending_reply_errors),
             )
         };
 
@@ -368,8 +369,16 @@ impl AppState {
             self.sm.push_hud(h, now_ms);
         }
         for a in pending_alerts {
-            if self.settings.device_alerts_enabled {
-                self.sm.push_device_alert(a, now_ms);
+            if self.settings.device_alerts_enabled && self.sm.push_device_alert(a, now_ms) {
+                play_alert_chime(self.settings.sfx_enabled);
+            }
+        }
+        for err in pending_reply_errors {
+            if self.sm.mark_last_outgoing_reply_failed(&err, now_ms) {
+                notif_changed = true;
+                play_alert_chime(self.settings.sfx_enabled);
+            } else {
+                self.push_quick_toast_accent("Gagal Kirim Telegram", &err, "#FF453A");
                 play_alert_chime(self.settings.sfx_enabled);
             }
         }
@@ -506,16 +515,28 @@ impl AppState {
         let next_conv = if on_notif_surface {
             self.sm.active_notification.as_ref().map(|n| {
                 (
-                    n.app_name.to_ascii_lowercase(),
-                    n.sender.to_ascii_lowercase(),
+                    n.app_name.trim().to_ascii_lowercase(),
+                    n.sender.trim().to_ascii_lowercase(),
                     n.chat_id,
                 )
             })
         } else {
             None
         };
-        if next_conv != self.active_reply_conv {
-            self.active_reply_conv = next_conv;
+        let same_conv = match (&self.active_reply_conv, &next_conv) {
+            (None, None) => true,
+            (Some((a1, s1, c1)), Some((a2, s2, c2))) => {
+                a1 == a2
+                    && if *c1 != 0 && *c2 != 0 {
+                        c1 == c2
+                    } else {
+                        s1 == s2
+                    }
+            }
+            _ => false,
+        };
+        self.active_reply_conv = next_conv;
+        if !same_conv {
             if !self.view.reply_input.text.is_empty() {
                 self.view.reply_input.clear();
             }
@@ -532,6 +553,30 @@ impl AppState {
             || self.view.clip_search_input.focused
     }
 
+    fn is_point_on_text_input(&self, x_dip: f32, y_dip: f32) -> bool {
+        let send_activatable = !self.view.reply_input.text.trim().is_empty() || self.is_typing();
+        (!self.hits.notif_reply_box.is_empty() && self.hits.notif_reply_box.contains(x_dip, y_dip))
+            || (send_activatable
+                && !self.hits.notif_send_btn.is_empty()
+                && self.hits.notif_send_btn.contains(x_dip, y_dip))
+            || (!self.hits.cmd_input_box.is_empty()
+                && self.hits.cmd_input_box.contains(x_dip, y_dip))
+            || (!self.hits.todo_input_box.is_empty()
+                && self.hits.todo_input_box.contains(x_dip, y_dip))
+            || (!self.hits.clip_search_box.is_empty()
+                && self.hits.clip_search_box.contains(x_dip, y_dip))
+            || self
+                .hits
+                .tray_unread_reply_btns
+                .iter()
+                .any(|(_, r)| r.contains(x_dip, y_dip))
+            || self
+                .hits
+                .tray_notif_reply_btns
+                .iter()
+                .any(|(_, r)| r.contains(x_dip, y_dip))
+    }
+
     fn set_active_field(&mut self, field: ActiveField) {
         let now = now_unix_ms();
         self.view.reply_input.blur();
@@ -545,12 +590,10 @@ impl AppState {
             ActiveField::ClipSearch => self.view.clip_search_input.focus(now),
             ActiveField::None => {}
         }
-        let active = self.is_typing();
-        set_window_no_activate(self.hwnd, !active);
-        if active {
-            unsafe {
-                let _ = SetForegroundWindow(self.hwnd);
-            }
+        // Defer SetWindowPos/SetForegroundWindow/SetFocus via WM_ACTIVATE_FOR_TYPING so wnd_proc
+        // never re-enters synchronously while &mut AppState is borrowed.
+        unsafe {
+            let _ = PostMessageW(self.hwnd, WM_ACTIVATE_FOR_TYPING, WPARAM(0), LPARAM(0));
         }
         self.dirty = true;
     }
@@ -580,7 +623,7 @@ impl AppState {
             play_click(self.settings.sfx_enabled);
         }
         self.view.reply_input.clear();
-        if keep_open_telegram && self.sm.append_outgoing_reply(txt, now_ms) {
+        if keep_open_telegram && self.td_status.ready && self.sm.append_outgoing_reply(txt, now_ms) {
             // Stay open inside the Notch with the new outgoing bubble visible & input focused
             // so the user can keep chatting back-and-forth without opening Telegram!
             self.set_active_field(ActiveField::Reply);
@@ -3026,6 +3069,56 @@ unsafe extern "system" fn wnd_proc(
     if ptr.is_null() {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
+
+    // Handle activation/focus messages BEFORE creating `&mut AppState` so synchronous Win32
+    // notifications (`WM_WINDOWPOSCHANGED`, `WM_ACTIVATE`, `WM_SETFOCUS`) never alias `&mut AppState`.
+    if msg == WM_MOUSEACTIVATE {
+        let mouse_msg = ((lparam.0 >> 16) & 0xFFFF) as u32;
+        if mouse_msg != WM_LBUTTONDOWN {
+            return LRESULT(MA_NOACTIVATE as isize);
+        }
+        let pos = GetMessagePos();
+        let mut cur_pt = POINT {
+            x: (pos & 0xFFFF) as i16 as i32,
+            y: ((pos >> 16) & 0xFFFF) as i16 as i32,
+        };
+        let _ = ScreenToClient(hwnd, &mut cur_pt);
+        let should_activate = {
+            let st = &*ptr;
+            let scale = st.dpi_scale.max(0.5);
+            st.is_point_on_text_input(cur_pt.x as f32 / scale, cur_pt.y as f32 / scale)
+                || st.is_typing()
+        };
+        if should_activate {
+            set_window_no_activate(hwnd, false);
+            return LRESULT(MA_ACTIVATE as isize);
+        }
+        return LRESULT(MA_NOACTIVATE as isize);
+    }
+    if msg == WM_ACTIVATE_FOR_TYPING {
+        let want = (&*ptr).is_typing();
+        if want {
+            let focused = activate_window_for_typing(hwnd);
+            if !focused {
+                {
+                    let st = &mut *ptr;
+                    if st.is_typing() {
+                        st.view.reply_input.blur();
+                        st.view.cmd_input.blur();
+                        st.view.todo_input.blur();
+                        st.view.clip_search_input.blur();
+                        st.dirty = true;
+                        st.render_now();
+                    }
+                }
+                set_window_no_activate(hwnd, true);
+            }
+        } else {
+            set_window_no_activate(hwnd, true);
+        }
+        return LRESULT(0);
+    }
+
     let state = &mut *ptr;
 
     match msg {
@@ -3278,16 +3371,17 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_ACTIVATE => {
-            if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE
-                && !state.is_modal_active()
-                && state.is_typing()
-            {
-                state.set_active_field(ActiveField::None);
-                if state.sm.current_surface == IslandSurface::CommandBar {
-                    state.sm.close_command_bar(now_unix_ms());
-                    state.sync_target_shape();
+            if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE && !state.is_modal_active() {
+                if state.is_typing() {
+                    state.set_active_field(ActiveField::None);
+                    if state.sm.current_surface == IslandSurface::CommandBar {
+                        state.sm.close_command_bar(now_unix_ms());
+                        state.sync_target_shape();
+                    }
+                    state.render_now();
+                } else {
+                    let _ = PostMessageW(hwnd, WM_ACTIVATE_FOR_TYPING, WPARAM(0), LPARAM(0));
                 }
-                state.render_now();
             }
             LRESULT(0)
         }

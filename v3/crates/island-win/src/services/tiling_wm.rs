@@ -22,6 +22,10 @@ pub struct TilingManager {
     order: Vec<isize>,
     /// HWNDs explicitly toggled to floating by the user.
     user_floated: HashSet<isize>,
+    /// Newly opened HWNDs auto-floated when `tiling_auto_tile_new_windows == false` so new apps keep full/original size.
+    auto_floated_new: HashSet<isize>,
+    /// Whether the current tiling session has completed its initial capture of open windows.
+    session_active: bool,
     /// Original pre-tiling `WINDOWPLACEMENT` per HWND so disabling tiling restores exact bounds cleanly.
     saved_placements: HashMap<isize, WINDOWPLACEMENT>,
     last_signature: String,
@@ -38,6 +42,8 @@ impl TilingManager {
         Self {
             order: Vec::new(),
             user_floated: HashSet::new(),
+            auto_floated_new: HashSet::new(),
+            session_active: false,
             saved_placements: HashMap::new(),
             last_signature: String::new(),
         }
@@ -82,6 +88,8 @@ impl TilingManager {
             }
         }
         self.order.clear();
+        self.auto_floated_new.clear();
+        self.session_active = false;
         self.last_signature.clear();
     }
 
@@ -99,8 +107,9 @@ impl TilingManager {
         if fg == 0 {
             return false;
         }
-        let now_floating = if self.user_floated.contains(&fg) {
+        let now_floating = if self.user_floated.contains(&fg) || self.auto_floated_new.contains(&fg) {
             self.user_floated.remove(&fg);
+            self.auto_floated_new.remove(&fg);
             false
         } else {
             self.user_floated.insert(fg);
@@ -146,36 +155,64 @@ impl TilingManager {
         }
     }
 
+    fn reconcile_order(&mut self, eligible: Vec<isize>, auto_tile_new: bool) {
+        if auto_tile_new {
+            self.auto_floated_new.clear();
+        }
+        let eligible_set: HashSet<isize> = eligible.iter().copied().collect();
+        self.order.retain(|h| eligible_set.contains(h));
+
+        if !self.session_active {
+            self.session_active = true;
+            for h in eligible {
+                if !self.order.contains(&h) && !self.auto_floated_new.contains(&h) {
+                    self.order.push(h);
+                }
+            }
+        } else {
+            for h in eligible {
+                if self.order.contains(&h) || self.auto_floated_new.contains(&h) {
+                    continue;
+                }
+                if auto_tile_new {
+                    self.order.push(h);
+                } else {
+                    // Never shrink/tile newly launched apps — keep them at their original/full size!
+                    self.auto_floated_new.insert(h);
+                }
+            }
+        }
+    }
+
     /// Reconcile open windows and apply tiling layout if enabled and window list/layout changed (or forced).
     pub fn tick_and_apply(&mut self, settings: &AppSettings, force: bool) -> bool {
         if !settings.tiling_enabled {
-            if !self.saved_placements.is_empty() {
+            if !self.saved_placements.is_empty() || self.session_active {
                 self.restore_all();
             }
             return false;
         }
-        let eligible = self.collect_eligible_windows(settings);
-        let eligible_set: HashSet<isize> = eligible.iter().copied().collect();
-
-        // Keep existing order for still-present windows, append newly opened windows
-        self.order.retain(|h| eligible_set.contains(h));
-        for h in eligible {
-            if !self.order.contains(&h) {
-                self.order.push(h);
-            }
+        if settings.tiling_auto_tile_new_windows {
+            self.auto_floated_new.clear();
         }
-        // Prune dead HWNDs from user_floated
+        // Prune dead HWNDs from float sets before collecting eligible windows
         self.user_floated
             .retain(|&h| unsafe { IsWindow(HWND(h as *mut c_void)).as_bool() });
+        self.auto_floated_new
+            .retain(|&h| unsafe { IsWindow(HWND(h as *mut c_void)).as_bool() });
+
+        let eligible = self.collect_eligible_windows(settings);
+        self.reconcile_order(eligible, settings.tiling_auto_tile_new_windows);
 
         let sig = format!(
-            "{:?}|{:?}|{}|{}|{:.2}|{:?}",
+            "{:?}|{:?}|{}|{}|{:.2}|{:?}|{}",
             settings.tiling_layout,
             self.order,
             settings.tiling_outer_gap,
             settings.tiling_inner_gap,
             settings.tiling_master_ratio,
-            settings.replace_taskbar
+            settings.replace_taskbar,
+            settings.tiling_auto_tile_new_windows
         );
         if !force && sig == self.last_signature {
             return false;
@@ -238,7 +275,7 @@ impl TilingManager {
         let screen = get_primary_screen_info();
         let mut out = Vec::new();
         for (raw_hwnd, _title, exe) in enumerate_visible_windows() {
-            if self.user_floated.contains(&raw_hwnd) {
+            if self.user_floated.contains(&raw_hwnd) || self.auto_floated_new.contains(&raw_hwnd) {
                 continue;
             }
             let stem = Path::new(&exe)
@@ -311,5 +348,29 @@ fn apply_window_rect_dwm_compensated(hwnd: HWND, target: RectF) {
         let h = (target.height().round() as i32 + pad_t + pad_b).max(120);
 
         let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn newly_running_windows_stay_unshrunk_when_auto_tile_new_is_disabled() {
+        let mut tm = TilingManager::new();
+        // Initial tiling session captures already-open windows [100, 200]
+        tm.reconcile_order(vec![100, 200], false);
+        assert_eq!(tm.order, vec![100, 200]);
+        assert!(tm.auto_floated_new.is_empty());
+
+        // Newly running app 300 appears -> auto-floated (NOT shrunk/tiled into order!)
+        tm.reconcile_order(vec![100, 200, 300], false);
+        assert_eq!(tm.order, vec![100, 200]);
+        assert!(tm.auto_floated_new.contains(&300));
+
+        // If user turns auto_tile_new ON, 300 joins tiling cleanly
+        tm.reconcile_order(vec![100, 200, 300], true);
+        assert_eq!(tm.order, vec![100, 200, 300]);
+        assert!(tm.auto_floated_new.is_empty());
     }
 }

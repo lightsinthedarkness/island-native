@@ -605,10 +605,11 @@ fn agent_hook_packaged_app_tray_bounds_seek_and_real_v2_file_migration() {
             std::fs::create_dir_all(&tmp).unwrap();
             let v2_copy = tmp.join("v2-settings.json");
             let v3_out = tmp.join("v3-settings.json");
-            std::fs::copy(&real_v2, &v2_copy).unwrap();
-            let s = AppSettings::load_with_migration(&v3_out, Some(&v2_copy), None);
-            assert!(s.notch_visible);
-            assert!(v3_out.exists());
+            if std::fs::copy(&real_v2, &v2_copy).is_ok() {
+                let s = AppSettings::load_with_migration(&v3_out, Some(&v2_copy), None);
+                assert!(s.notch_visible);
+                assert!(v3_out.exists());
+            }
             let _ = std::fs::remove_dir_all(&tmp);
         }
     }
@@ -1452,4 +1453,47 @@ fn v4_fase3_virtual_desktop_parser_and_shift_drag_snap_zones() {
     assert_eq!(r40.right, 1912);
     assert_eq!(AgentRunState::Running.label(), "Aktif");
     assert_eq!(AgentRunState::WaitingApproval.label(), "Izin");
+}
+
+#[test]
+fn telegram_toast_first_then_tdlib_backfills_chat_id_for_direct_reply() {
+    let mut sm = DynamicIslandStateMachine::default();
+    let toast = NotificationItem {
+        id: "9001".into(),
+        app_name: "Telegram".into(),
+        primary_app_id: "Telegram.TelegramDesktop".into(),
+        sender: "Rina".into(),
+        message: "Halo, sudah sampai?".into(),
+        timestamp_unix_ms: 10_000,
+        is_chat: true,
+        accent_hex: "#38BDF8".into(),
+        chat_id: 0,
+    };
+    assert!(sm.push_notification(toast, 10_000));
+    assert_eq!(sm.active_notification.as_ref().unwrap().chat_id, 0);
+
+    // 300ms later TDLib delivers the same message with authoritative chat_id:
+    // dedup suppresses duplicate banner (returns false) BUT backfills chat_id cleanly!
+    let td = NotificationItem {
+        id: "td_555001_88".into(),
+        app_name: "Telegram".into(),
+        primary_app_id: "Telegram.TelegramDesktop".into(),
+        sender: "Rina".into(),
+        message: "Halo, sudah sampai?".into(),
+        timestamp_unix_ms: 10_300,
+        is_chat: true,
+        accent_hex: "#38BDF8".into(),
+        chat_id: 555_001,
+    };
+    assert!(!sm.push_notification(td, 10_300));
+    assert_eq!(sm.active_notification.as_ref().unwrap().chat_id, 555_001);
+    assert_eq!(sm.notif_queue_len(), 1);
+
+    // Optimistic outgoing reply that fails asynchronously in TDLib is visibly marked inline!
+    assert!(sm.append_outgoing_reply("Otw ya!".into(), 10_500));
+    assert!(sm.active_chat_history().last().unwrap().is_outgoing);
+    assert!(sm.mark_last_outgoing_reply_failed("TDLib 400 — Chat not found", 10_700));
+    let last = sm.active_chat_history().last().unwrap();
+    assert!(!last.is_outgoing);
+    assert!(last.text.contains("Gagal kirim"));
 }

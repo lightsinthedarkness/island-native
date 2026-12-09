@@ -323,6 +323,10 @@ impl SettingsWindowHost {
                         settings.tiling_enabled = !settings.tiling_enabled;
                         events.push(SettingsWindowEvent::LiveChanged);
                     }
+                    SettingsAction::ToggleTilingAutoNew => {
+                        settings.tiling_auto_tile_new_windows = !settings.tiling_auto_tile_new_windows;
+                        events.push(SettingsWindowEvent::LiveChanged);
+                    }
                     SettingsAction::SetTilingLayout(layout) => {
                         // Only update the layout preset; NEVER silently force-enable auto-tiling!
                         settings.tiling_layout = layout;

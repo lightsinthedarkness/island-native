@@ -556,7 +556,7 @@ impl DynamicIslandStateMachine {
         }
     }
 
-    pub fn push_device_alert(&mut self, alert: DeviceAlertEvent, now_ms: i64) {
+    pub fn push_device_alert(&mut self, alert: DeviceAlertEvent, now_ms: i64) -> bool {
         if !self.has_pending_approval
             && !self.command_bar_open
             && !(self.active_notification.is_some()
@@ -568,6 +568,9 @@ impl DynamicIslandStateMachine {
             self.device_alert_entered_ms = now_ms;
             self.current_surface = IslandSurface::DeviceAlert;
             self.last_spring = NotchSpring::Alert;
+            true
+        } else {
+            false
         }
     }
 
@@ -673,6 +676,48 @@ impl DynamicIslandStateMachine {
         self.notification_progress = 1.0;
         self.last_interaction_ms = Some(now_ms);
         self.current_surface = IslandSurface::NotifExpanded;
+        true
+    }
+
+    /// Replace the last optimistic outgoing reply bubble with a visible failure notice inside
+    /// `NotifExpanded` when TDLib asynchronously rejects a `sendMessage` request.
+    /// Returns `true` if shown inline inside an open Telegram chat thread, `false` otherwise.
+    pub fn mark_last_outgoing_reply_failed(&mut self, error_msg: &str, now_ms: i64) -> bool {
+        if self.current_surface != IslandSurface::NotifExpanded {
+            return false;
+        }
+        let Some(entry) = self.notif_queue.get_mut(self.active_notif_idx) else {
+            return false;
+        };
+        if !entry.item.app_name.eq_ignore_ascii_case("Telegram") {
+            return false;
+        }
+        let reason = error_msg.trim();
+        let notice = if reason.is_empty() {
+            "⚠ Gagal kirim (teks disalin ke clipboard)".to_string()
+        } else {
+            format!("⚠ Gagal kirim: {} (disalin)", reason)
+        };
+        if let Some(last) = entry.history.last_mut() {
+            if last.is_outgoing {
+                last.is_outgoing = false;
+                last.text = notice;
+                last.timestamp_unix_ms = now_ms;
+            } else {
+                push_chat_history_lines(
+                    &mut entry.history,
+                    &[ChatMessageLine {
+                        text: notice,
+                        timestamp_unix_ms: now_ms,
+                        is_outgoing: false,
+                    }],
+                    false,
+                );
+            }
+        }
+        self.chat_scroll_offset = 0;
+        self.notif_entered_ms = now_ms;
+        self.notification_progress = 1.0;
         true
     }
 
@@ -791,6 +836,24 @@ impl DynamicIslandStateMachine {
                     false
                 });
             if is_dup {
+                // Backfill authoritative TDLib chat_id if a Toast/UIA duplicate arrived first with chat_id == 0
+                if item.chat_id != 0 {
+                    for q in &mut self.notif_queue {
+                        if same_conversation(&q.item, &item) && q.item.chat_id == 0 {
+                            q.item.chat_id = item.chat_id;
+                        }
+                    }
+                    if let Some(active) = &mut self.active_notification {
+                        if same_conversation(active, &item) && active.chat_id == 0 {
+                            active.chat_id = item.chat_id;
+                        }
+                    }
+                    for u in &mut self.unread_inbox {
+                        if same_conversation(&u.item, &item) && u.item.chat_id == 0 {
+                            u.item.chat_id = item.chat_id;
+                        }
+                    }
+                }
                 return false;
             }
         }

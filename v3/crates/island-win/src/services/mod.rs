@@ -172,6 +172,7 @@ pub struct ServiceSharedState {
     pub pending_notifs: Vec<NotificationItem>,
     pub pending_huds: Vec<HudEvent>,
     pub pending_alerts: Vec<DeviceAlertEvent>,
+    pub pending_reply_errors: Vec<String>,
     pub active_approval: Option<PendingApproval>,
 }
 
@@ -327,6 +328,7 @@ fn services_worker_loop(
     let ocr_busy = Arc::new(AtomicBool::new(false));
     let vd_busy = Arc::new(AtomicBool::new(false));
     let mut last_pushed_lyric = String::new();
+    let mut last_tg_reply_text = String::new();
 
     while !stop.load(Ordering::Relaxed) {
         let mut dirty = false;
@@ -594,11 +596,26 @@ fn services_worker_loop(
                     let trimmed = text.trim();
                     if !trimmed.is_empty() {
                         let is_tg = app_name.eq_ignore_ascii_case("Telegram");
+                        let td_ready = td_client.as_ref().map(|t| t.is_ready()).unwrap_or(false);
                         let mut sent = false;
-                        if is_tg && chat_id != 0 {
+                        if is_tg && td_ready && (chat_id != 0 || !sender.trim().is_empty()) {
                             if let Some(td) = &td_client {
-                                sent = td.send_text(chat_id, trimmed);
+                                sent = td.send_text(chat_id, &sender, trimmed);
+                                if sent {
+                                    last_tg_reply_text = trimmed.to_string();
+                                }
                             }
+                            crate::log_info(&format!(
+                                "QuickReply TDLib dispatch chat_id={} has_sender={} ok={}",
+                                chat_id,
+                                !sender.trim().is_empty(),
+                                sent
+                            ));
+                        } else if is_tg {
+                            crate::log_info(&format!(
+                                "QuickReply TDLib skipped td_ready={} chat_id={}",
+                                td_ready, chat_id
+                            ));
                         }
                         if is_tg && !sent {
                             sent = try_send_telegram_reply_uia(&sender, trimmed);
@@ -609,7 +626,33 @@ fn services_worker_loop(
                             if !focus_or_launch_notification_app(&app_name, &primary_app_id)
                                 && is_tg
                             {
-                                let _ = launch_app("Telegram.exe");
+                                let launched_appdata = std::env::var_os("APPDATA")
+                                    .map(|a| {
+                                        std::path::PathBuf::from(a)
+                                            .join("Telegram Desktop")
+                                            .join("Telegram.exe")
+                                    })
+                                    .filter(|p| p.is_file())
+                                    .map(|p| launch_app(&p.to_string_lossy()))
+                                    .unwrap_or(false);
+                                if !launched_appdata {
+                                    let _ = launch_app("Telegram.exe");
+                                }
+                            }
+                            if is_tg {
+                                let ts = now_unix_ms();
+                                if let Ok(mut st) = shared.lock() {
+                                    st.pending_alerts.push(DeviceAlertEvent {
+                                        kind: island_core::state_machine::DeviceAlertKind::SystemGuard,
+                                        title: "Balasan Disalin ke Clipboard".into(),
+                                        subtitle: "Login Telegram di Pengaturan → Telegram untuk balas langsung".into(),
+                                        battery_percent: None,
+                                        accent_hex: "#38BDF8".into(),
+                                        duration_seconds: 3.6,
+                                        timestamp_ms: ts,
+                                    });
+                                }
+                                dirty = true;
                             }
                         }
                     }
@@ -966,6 +1009,30 @@ fn services_worker_loop(
                         st.pending_notifs.push(item);
                     }
                     dirty = true;
+                }
+                TdIpcEvent::SendResult { chat_id, ok, error } => {
+                    if ok {
+                        last_tg_reply_text.clear();
+                    } else {
+                        crate::log_err(&format!(
+                            "QuickReply TDLib failed chat_id={} err={}",
+                            chat_id, error
+                        ));
+                        // Preserve user's reply text on clipboard so nothing is ever lost on send error
+                        if !last_tg_reply_text.is_empty() {
+                            let _ = write_clipboard_text(&last_tg_reply_text);
+                            last_tg_reply_text.clear();
+                        }
+                        let sub = if error.trim().is_empty() {
+                            "Cek status login Telegram di Pengaturan".into()
+                        } else {
+                            error
+                        };
+                        if let Ok(mut st) = shared.lock() {
+                            st.pending_reply_errors.push(sub);
+                        }
+                        dirty = true;
+                    }
                 }
             }
         }

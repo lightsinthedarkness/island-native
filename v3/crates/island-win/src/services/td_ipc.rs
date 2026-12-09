@@ -29,6 +29,11 @@ pub struct TdStatusSnapshot {
 pub enum TdIpcEvent {
     Status(TdStatusSnapshot),
     Message(NotificationItem),
+    SendResult {
+        chat_id: i64,
+        ok: bool,
+        error: String,
+    },
 }
 
 pub struct TdIpcClient {
@@ -99,16 +104,17 @@ impl TdIpcClient {
         self.write_cmd(&json!({ "cmd": "password", "password": password }));
     }
 
-    pub fn send_text(&self, chat_id: i64, text: &str) -> bool {
-        if !self.is_ready() || chat_id == 0 || text.trim().is_empty() {
+    pub fn send_text(&self, chat_id: i64, sender: &str, text: &str) -> bool {
+        let clean = text.trim();
+        if !self.is_ready() || (chat_id == 0 && sender.trim().is_empty()) || clean.is_empty() {
             return false;
         }
         self.write_cmd(&json!({
             "cmd": "send",
             "chat_id": chat_id,
-            "text": text.trim()
-        }));
-        true
+            "sender": sender.trim(),
+            "text": clean
+        }))
     }
 
     pub fn reset_session(&self) {
@@ -133,15 +139,17 @@ impl TdIpcClient {
         }
     }
 
-    fn write_cmd(&self, val: &Value) {
+    fn write_cmd(&self, val: &Value) -> bool {
         if let Ok(line) = serde_json::to_string(val) {
             if let Ok(mut guard) = self.stdin.lock() {
                 if let Some(s) = guard.as_mut() {
-                    let _ = writeln!(s, "{}", line);
-                    let _ = s.flush();
+                    if writeln!(s, "{}", line).is_ok() && s.flush().is_ok() {
+                        return true;
+                    }
                 }
             }
         }
+        false
     }
 }
 
@@ -344,6 +352,20 @@ fn supervisor_loop(
                         if !item.message.trim().is_empty() {
                             let _ = event_tx.send(TdIpcEvent::Message(item));
                         }
+                    }
+                    Some("send_result") => {
+                        let cid = val.get("chat_id").and_then(Value::as_i64).unwrap_or(0);
+                        let ok = val.get("ok").and_then(Value::as_bool).unwrap_or(false);
+                        let error = val
+                            .get("error")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        let _ = event_tx.send(TdIpcEvent::SendResult {
+                            chat_id: cid,
+                            ok,
+                            error,
+                        });
                     }
                     _ => {}
                 }

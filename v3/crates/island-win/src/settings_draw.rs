@@ -13,7 +13,7 @@ use island_core::tiling::TileLayout;
 use windows::Win32::Graphics::Direct2D::ID2D1RenderTarget;
 
 pub const SETTINGS_W_DIP: u32 = 760;
-pub const SETTINGS_H_DIP: u32 = 540;
+pub const SETTINGS_H_DIP: u32 = 596;
 
 pub const TG_LOGIN_W_DIP: u32 = 460;
 pub const TG_LOGIN_H_DIP: u32 = 620;
@@ -55,6 +55,7 @@ pub enum SettingsAction {
     ToggleLoginIntro,
     ToggleAutoStudioLock,
     ToggleTiling,
+    ToggleTilingAutoNew,
     SetTilingLayout(TileLayout),
     ToggleDesktopWidgets,
     ToggleDynamicWallpaperAccent,
@@ -604,6 +605,14 @@ pub fn draw_settings_frame(
                 "Tata jendela otomatis dengan gap rapi (nonaktif = jendela bebas)",
                 settings.tiling_enabled,
                 SettingsAction::ToggleTiling,
+                &mut hits,
+            );
+            y = draw_toggle_row(
+                rt, ctx, cl, cr, y, accent,
+                "Jangan Perkecil Aplikasi Baru (Auto-Float)",
+                "Aplikasi yang baru dibuka tetap ukuran asli/penuh (tidak di-tile)",
+                !settings.tiling_auto_tile_new_windows,
+                SettingsAction::ToggleTilingAutoNew,
                 &mut hits,
             );
             draw_section_label(rt, ctx, cl, cr, y + 2.0, "Preset Layout Tiling");

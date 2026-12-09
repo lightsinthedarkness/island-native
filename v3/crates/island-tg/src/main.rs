@@ -157,6 +157,8 @@ enum InCmd {
     },
     Send {
         chat_id: i64,
+        #[serde(default)]
+        sender: String,
         text: String,
     },
     ResetSession,
@@ -186,6 +188,8 @@ struct SharedTdState {
     api_hash: String,
     phone: String,
     chats: HashMap<i64, KnownChat>,
+    load_chats_pages: u8,
+    send_seq: u64,
 }
 
 impl SharedTdState {
@@ -305,6 +309,54 @@ fn send_phone(api: &TdApi, st: &mut SharedTdState) {
     api.send_json(st.client_id, &req.to_string());
 }
 
+fn strip_unread_count_suffix(raw: &str) -> &str {
+    let s = raw.trim();
+    if let Some(open) = s.rfind(" (") {
+        if let Some(inner) = s[open + 2..].strip_suffix(')') {
+            let low = inner.trim().to_ascii_lowercase();
+            if let Some((num_part, unit)) = low.split_once(' ') {
+                if !num_part.is_empty()
+                    && num_part.chars().all(|c| c.is_ascii_digit())
+                    && matches!(unit.trim(), "pesan" | "message" | "messages" | "unread")
+                {
+                    return s[..open].trim();
+                }
+            }
+        }
+    }
+    s
+}
+
+fn resolve_chat_id_by_sender(chats: &HashMap<i64, KnownChat>, sender: &str) -> i64 {
+    let clean = strip_unread_count_suffix(sender);
+    let needle = clean.to_lowercase();
+    if needle.is_empty() {
+        return 0;
+    }
+    // 1. Unique exact match on private chats (refuse ambiguous duplicate display names!)
+    let mut priv_matches: Vec<i64> = chats
+        .iter()
+        .filter(|(_, c)| c.is_private && c.title.trim().to_lowercase() == needle)
+        .map(|(&cid, _)| cid)
+        .collect();
+    if priv_matches.len() == 1 {
+        return priv_matches.remove(0);
+    }
+    if priv_matches.len() > 1 {
+        return 0;
+    }
+    // 2. Unique exact match on any chat (e.g. group mention)
+    let mut any_matches: Vec<i64> = chats
+        .iter()
+        .filter(|(_, c)| c.title.trim().to_lowercase() == needle)
+        .map(|(&cid, _)| cid)
+        .collect();
+    if any_matches.len() == 1 {
+        return any_matches.remove(0);
+    }
+    0
+}
+
 fn start_client_locked(api: &TdApi, st: &mut SharedTdState) {
     if st.client_id >= 0 {
         return;
@@ -363,6 +415,8 @@ fn main() {
         api_hash,
         phone,
         chats: HashMap::new(),
+        load_chats_pages: 0,
+        send_seq: 0,
     }));
 
     let api = match TdApi::load() {
@@ -459,9 +513,10 @@ fn main() {
                             "authorizationStateReady" => {
                                 st.prefer_qr = false;
                                 st.qr_link.clear();
+                                st.load_chats_pages = 1;
                                 api_rx.send_json(
                                     st.client_id,
-                                    "{\"@type\":\"loadChats\",\"limit\":50}",
+                                    "{\"@type\":\"loadChats\",\"limit\":50,\"@extra\":\"load_chats\"}",
                                 );
                                 st.status = "siap (terhubung)".into();
                             }
@@ -475,18 +530,84 @@ fn main() {
                             "authorizationStateClosed" => {
                                 st.client_id = -1;
                                 st.params_sent = false;
+                                st.chats.clear();
+                                st.load_chats_pages = 0;
                             }
                             _ => {}
                         }
                         emit_json(&out_rx, &st.status_payload());
                     }
+                    "ok" => {
+                        let extra = val.get("@extra").and_then(Value::as_str).unwrap_or("");
+                        if extra == "load_chats"
+                            && st.is_ready()
+                            && st.chats.len() < 200
+                            && st.load_chats_pages < 8
+                        {
+                            st.load_chats_pages += 1;
+                            api_rx.send_json(
+                                st.client_id,
+                                "{\"@type\":\"loadChats\",\"limit\":50,\"@extra\":\"load_chats\"}",
+                            );
+                        }
+                    }
+                    "message" => {
+                        let extra = val.get("@extra").and_then(Value::as_str).unwrap_or("");
+                        if let Some(rest) = extra.strip_prefix("send_reply:") {
+                            let cid = rest
+                                .rsplit_once(':')
+                                .and_then(|(_, c)| c.parse::<i64>().ok())
+                                .unwrap_or(0);
+                            emit_json(
+                                &out_rx,
+                                &json!({
+                                    "event": "send_result",
+                                    "chat_id": cid,
+                                    "ok": true,
+                                    "error": "",
+                                }),
+                            );
+                        }
+                    }
                     "error" => {
+                        let extra = val.get("@extra").and_then(Value::as_str).unwrap_or("");
+                        let code = val.get("code").and_then(Value::as_i64).unwrap_or(0);
                         let emsg = val
                             .get("message")
                             .and_then(Value::as_str)
                             .unwrap_or("unknown");
+                        // TDLib returns 404 Not Found when loadChats reaches the end of the chat list
+                        if extra == "load_chats" && code == 404 {
+                            continue;
+                        }
+                        if let Some(rest) = extra.strip_prefix("send_reply:") {
+                            let cid = rest
+                                .rsplit_once(':')
+                                .and_then(|(_, c)| c.parse::<i64>().ok())
+                                .unwrap_or(0);
+                            emit_json(
+                                &out_rx,
+                                &json!({
+                                    "event": "send_result",
+                                    "chat_id": cid,
+                                    "ok": false,
+                                    "error": format!("TDLib {} — {}", code, emsg),
+                                }),
+                            );
+                            continue;
+                        }
                         st.status = format!("galat: {}", emsg);
                         emit_json(&out_rx, &st.status_payload());
+                    }
+                    "updateChatTitle" => {
+                        if let (Some(cid), Some(title)) = (
+                            val.get("chat_id").and_then(Value::as_i64),
+                            val.get("title").and_then(Value::as_str),
+                        ) {
+                            if let Some(entry) = st.chats.get_mut(&cid) {
+                                entry.title = title.to_string();
+                            }
+                        }
                     }
                     "updateNewChat" => {
                         if let Some(chat) = val.get("chat") {
@@ -644,36 +765,62 @@ fn main() {
                     }
                 }
             }
-            InCmd::Send { chat_id, text } => {
-                let ok = if let Ok(st) = state.lock() {
-                    if st.client_id >= 0 && st.is_ready() && chat_id != 0 && !text.trim().is_empty()
-                    {
-                        let req = json!({
-                            "@type": "sendMessage",
-                            "chat_id": chat_id,
-                            "input_message_content": {
-                                "@type": "inputMessageText",
-                                "text": {
-                                    "@type": "formattedText",
-                                    "text": text.trim()
-                                }
-                            }
-                        });
-                        api.send_json(st.client_id, &req.to_string());
-                        true
+            InCmd::Send {
+                chat_id,
+                sender,
+                text,
+            } => {
+                let err_opt = if let Ok(mut st) = state.lock() {
+                    if st.client_id < 0 || !st.is_ready() {
+                        Some("Sesi Telegram belum siap (login di Pengaturan)".to_string())
+                    } else if text.trim().is_empty() {
+                        Some("Pesan kosong".to_string())
                     } else {
-                        false
+                        let cid = if chat_id != 0 {
+                            chat_id
+                        } else {
+                            resolve_chat_id_by_sender(&st.chats, &sender)
+                        };
+                        if cid != 0 {
+                            st.send_seq = st.send_seq.wrapping_add(1);
+                            let req = json!({
+                                "@type": "sendMessage",
+                                "@extra": format!("send_reply:{}:{}", st.send_seq, cid),
+                                "chat_id": cid,
+                                "input_message_content": {
+                                    "@type": "inputMessageText",
+                                    "text": {
+                                        "@type": "formattedText",
+                                        "text": text.trim()
+                                    }
+                                }
+                            });
+                            api.send_json(st.client_id, &req.to_string());
+                            None
+                        } else {
+                            Some("Chat belum ditemukan di daftar chat TDLib".to_string())
+                        }
                     }
                 } else {
-                    false
+                    Some("State TDLib terkunci".to_string())
                 };
-                emit_json(
-                    &out_lock,
-                    &json!({ "event": "send_result", "chat_id": chat_id, "ok": ok }),
-                );
+                // Only emit synchronously on local failure; real ok/error comes asynchronously from TDLib
+                if let Some(err_msg) = err_opt {
+                    emit_json(
+                        &out_lock,
+                        &json!({
+                            "event": "send_result",
+                            "chat_id": chat_id,
+                            "ok": false,
+                            "error": err_msg,
+                        }),
+                    );
+                }
             }
             InCmd::ResetSession => {
                 if let Ok(mut st) = state.lock() {
+                    st.chats.clear();
+                    st.load_chats_pages = 0;
                     if st.client_id >= 0 {
                         api.send_json(st.client_id, "{\"@type\":\"logOut\"}");
                         st.status = "keluar dari sesi Telegram…".into();
@@ -694,5 +841,67 @@ fn main() {
     stop.store(true, Ordering::Relaxed);
     if let Ok(h) = rx_thread {
         let _ = h.join();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_chat_id_by_sender_prefers_private_and_avoids_ambiguity() {
+        let mut chats = HashMap::new();
+        chats.insert(
+            101,
+            KnownChat {
+                title: "Rina".into(),
+                is_private: true,
+            },
+        );
+        chats.insert(
+            -202,
+            KnownChat {
+                title: "Rina".into(),
+                is_private: false,
+            },
+        );
+        chats.insert(
+            303,
+            KnownChat {
+                title: "Budi Dev".into(),
+                is_private: true,
+            },
+        );
+        chats.insert(
+            404,
+            KnownChat {
+                title: "Al".into(),
+                is_private: true,
+            },
+        );
+        chats.insert(
+            505,
+            KnownChat {
+                title: "Dup".into(),
+                is_private: true,
+            },
+        );
+        chats.insert(
+            606,
+            KnownChat {
+                title: "Dup".into(),
+                is_private: true,
+            },
+        );
+        // Exact private match wins over group with same name
+        assert_eq!(resolve_chat_id_by_sender(&chats, "rina"), 101);
+        // Safe unread-count suffix stripped cleanly
+        assert_eq!(resolve_chat_id_by_sender(&chats, "Budi Dev (2 pesan)"), 303);
+        // Never collide prefix ("Al" != "Alex") or group suffix ("Rina (Dev Team)" != private "Rina")
+        assert_eq!(resolve_chat_id_by_sender(&chats, "Alex"), 0);
+        assert_eq!(resolve_chat_id_by_sender(&chats, "Rina (Dev Team)"), 0);
+        // Never pick randomly between two contacts with identical display name
+        assert_eq!(resolve_chat_id_by_sender(&chats, "Dup"), 0);
+        assert_eq!(resolve_chat_id_by_sender(&chats, ""), 0);
     }
 }

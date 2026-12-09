@@ -179,6 +179,7 @@ pub struct AppSettings {
     pub dock_pins: Vec<String>,
     // v4 Atelier Desktop Environment fields (all serde-defaulted for lossless v3 migration)
     pub tiling_enabled: bool,
+    pub tiling_auto_tile_new_windows: bool,
     pub tiling_layout: TileLayout,
     pub tiling_outer_gap: i32,
     pub tiling_inner_gap: i32,
@@ -238,6 +239,7 @@ impl Default for AppSettings {
             notch_opacity: 0.96,
             dock_pins: Vec::new(),
             tiling_enabled: false,
+            tiling_auto_tile_new_windows: false,
             tiling_layout: TileLayout::Bsp,
             tiling_outer_gap: 12,
             tiling_inner_gap: 10,

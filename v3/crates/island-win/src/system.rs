@@ -16,24 +16,26 @@ use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::SystemInformation::{GetLocalTime, GetTickCount};
 use windows::Win32::System::Threading::{
-    CreateMutexW, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_LIMITED_INFORMATION,
+    AttachThreadInput, CreateMutexW, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::HiDpi::{
     GetDpiForMonitor, GetDpiForWindow, SetProcessDpiAwarenessContext,
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, MDT_EFFECTIVE_DPI,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetLastInputInfo, LASTINPUTINFO, VK_LBUTTON,
+    GetAsyncKeyState, GetFocus, GetLastInputInfo, SetFocus, LASTINPUTINFO, VK_LBUTTON,
 };
 use windows::Win32::UI::Shell::{
     SHQueryUserNotificationState, QUNS_RUNNING_D3D_FULL_SCREEN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindowLongW, GetWindowRect, MessageBoxW,
-    PostMessageW, SetForegroundWindow, SetWindowLongW, TrackPopupMenu, GWL_EXSTYLE, GWL_STYLE,
-    HMENU, MB_ICONWARNING, MB_OK, TRACK_POPUP_MENU_FLAGS, WM_NULL, WS_CAPTION, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_MAXIMIZE, WS_THICKFRAME,
+    BringWindowToTop, GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindowLongW,
+    GetWindowRect, GetWindowThreadProcessId, MessageBoxW, PostMessageW, SetForegroundWindow,
+    SetWindowLongW, SetWindowPos, TrackPopupMenu, GWL_EXSTYLE, GWL_STYLE, HMENU, MB_ICONWARNING,
+    MB_OK, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    TRACK_POPUP_MENU_FLAGS, WM_NULL, WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TRANSPARENT, WS_MAXIMIZE, WS_THICKFRAME,
 };
 
 pub fn to_wide(s: &str) -> Vec<u16> {
@@ -247,7 +249,43 @@ pub fn set_window_no_activate(hwnd: HWND, no_activate: bool) {
         } else {
             ex & !(WS_EX_NOACTIVATE.0 as i32)
         };
-        SetWindowLongW(hwnd, GWL_EXSTYLE, next);
+        if next != ex {
+            SetWindowLongW(hwnd, GWL_EXSTYLE, next);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+    }
+}
+
+/// Reliably activate and assign Win32 keyboard focus to a floating overlay window (e.g. Notch reply box)
+/// even when another application currently owns the Windows foreground lock.
+/// Returns `true` if `hwnd` holds Win32 keyboard focus (`GetFocus() == hwnd`) after activation.
+pub fn activate_window_for_typing(hwnd: HWND) -> bool {
+    set_window_no_activate(hwnd, false);
+    unsafe {
+        let fg = GetForegroundWindow();
+        let cur_tid = GetCurrentThreadId();
+        let fg_tid = if !fg.0.is_null() {
+            GetWindowThreadProcessId(fg, None)
+        } else {
+            0
+        };
+        let attached = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(fg_tid, cur_tid, true).as_bool();
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+        let _ = SetFocus(hwnd);
+        let ok = GetFocus() == hwnd;
+        if attached {
+            let _ = AttachThreadInput(fg_tid, cur_tid, false);
+        }
+        ok
     }
 }
 

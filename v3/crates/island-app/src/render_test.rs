@@ -781,6 +781,26 @@ pub fn run_all_surface_renders(out_dir: &Path) -> i32 {
         )
         .is_ok();
 
+    ok &= d2d
+        .render_to_png(
+            &out_dir.join("v3-31b-settings-tiling.png"),
+            SETTINGS_W_DIP,
+            SETTINGS_H_DIP,
+            2.0,
+            |rt, ctx| {
+                let _ = draw_settings_frame(
+                    rt,
+                    ctx,
+                    SETTINGS_W_DIP as f32,
+                    SETTINGS_H_DIP as f32,
+                    &settings,
+                    3,
+                    &sample_td,
+                );
+            },
+        )
+        .is_ok();
+
     // 32. Telegram TDLib Login Window (with live QR code)
     let mut tg_view = TgLoginViewState {
         status: TdStatusSnapshot {

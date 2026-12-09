@@ -442,3 +442,43 @@
   - `--render-test`: `RENDER_EXIT=0`, **45/45 PNGs** rendered; visually inspected `v3-20-panel-hardware.png`, `v3-20b-panel-hardware-audio.png`, `v3-20c-panel-hardware-agents.png`, `v3-28-dock-normal.png` (0 clipping, 0 overlap).
   - `measure-mem.ps1` (20s warmup + 30s / 15 samples, `--no-tdlib --benchmark`): **WS avg = 36.78 MB (max 38.70 MB)**, **Private avg = 7.71 MB (max 8.36 MB)**, **Threads avg = 13.9**.
   - *Not interactively tested from isolated `exebox` shell*: live `Shift+Drag` window snapping, `Ctrl+Win+Left/Right/D` virtual desktop switching, and interactive Per-App Audio/Agent window focus on primary desktop `WinSta0\Default`.
+
+## 2026-12-08 — Fix Telegram Notification Quick-Reply Bugs (Focus, `chat_id` Backfill & TDLib Delivery)
+- **Root Causes Fixed:**
+  1. **Win32 Keyboard Focus Blocked (`system.rs`, `main.rs`):** Handled `WM_MOUSEACTIVATE` (gated on `WM_LBUTTONDOWN` + `GetMessagePos()` over interactive text inputs / Tray `Balas`) before borrowing `&mut AppState`, flushed `SWP_FRAMECHANGED` in `set_window_no_activate`, and deferred `activate_window_for_typing` (`AttachThreadInput` + `BringWindowToTop` + `SetForegroundWindow` + `SetFocus` + `GetFocus()` verification) via `WM_ACTIVATE_FOR_TYPING` (`WM_APP + 21`) with unconditional `WS_EX_NOACTIVATE` restore on `WM_ACTIVATE(WA_INACTIVE)` — zero `wnd_proc` aliasing UB and reliable typing from any foreground app.
+  2. **Cross-Source Dedup Dropping `chat_id` (`state_machine.rs`, `sqlite_notif.rs`):** When Windows Toast (`chat_id = 0`) arrived before TDLib (`chat_id != 0`), dedup suppressed the duplicate without backfilling `chat_id`. Now backfills authoritative `chat_id` into `notif_queue`, `active_notification`, `unread_inbox`, and `notif_history`.
+  3. **TDLib Send Lookup, Multi-Page `loadChats`, & Async Error Visibility (`island-tg/src/main.rs`, `td_ipc.rs`, `services/mod.rs`, `state_machine.rs`):** Added safe unique `resolve_chat_id_by_sender` fallback (refusing ambiguous duplicates/prefix collisions, stripping only safe `" (N pesan)"` suffixes, clearing `st.chats` on close/logout), paginated `loadChats` up to 200 chats (ignoring benign `404`), async `send_result` tied to `send_reply:<seq>:<cid>`, inline failure marking via `mark_last_outgoing_reply_failed` + automatic clipboard backup on error, and `%APPDATA%\Telegram Desktop\Telegram.exe` fallback when TDLib is not logged in.
+  4. **Draft Wipe on `chat_id` Backfill (`main.rs`):** Updated `sync_reply_draft_for_active_notif` to trim and match `same_conversation` so `0 -> chat_id` upgrade never clears user draft or blurs focus.
+- **Audit & Verification (Observed):**
+  - Independent `Telegram Reply Bugfix Reviewer` audit identified 2 Critical, 2 High, and 2 Medium findings — all 6 resolved cleanly before final build.
+  - `cargo test --workspace --release`: **37 passed; 0 failed** (`3` `island-core`, `26` `core_tests`, `1` `island-tg`, `7` `island-win`), **0 warnings**.
+  - `cargo build --workspace --release`: exit `0`, **0 warnings**.
+  - `deploy.ps1 -SkipBuild`: deployed cleanly (`td\` intact 1 file, `v2\` rollback intact).
+  - `--smoke-services`: `SMOKE_EXIT=0`, `SMOKE_FAILED=0`, `E2E_UI_CHECK: ok=true`.
+  - `IslandNativeTg.exe --probe-version`: `TD_PROBE_EXIT=0`, `TDLIB_PROBE_OK version=1.8.69`.
+  - `gitleaks detect --no-git --source v3/crates --redact`: `GITLEAKS_EXIT=0` (`no leaks found`).
+  - *Not interactively tested from isolated `exebox` shell*: live interactive Telegram reply typing & real TDLib `sendMessage` round-trip on primary desktop `WinSta0\Default`.
+
+## 2026-12-08 — Keep Newly Running Apps Unshrunk (`Jangan Perkecil Aplikasi Baru (Auto-Float)`)
+- **Key Changes:**
+  - `island-core/src/settings.rs`: Added `tiling_auto_tile_new_windows: bool` (default `false` so newly opened apps stay full/original size).
+  - `island-win/src/services/tiling_wm.rs`: Added `auto_floated_new: HashSet<isize>`, `session_active: bool`, and `reconcile_order` so any newly opened window while a tiling session is active is auto-floated (never shrunk or un-maximized) unless `tiling_auto_tile_new_windows` is explicitly turned ON; `toggle_float_foreground()` can still opt any window in/out cleanly, and `restore_all()` resets session state. Added unit test `newly_running_windows_stay_unshrunk_when_auto_tile_new_is_disabled`.
+  - `island-win/src/settings_draw.rs`, `island-app/src/{settings_ui.rs, render_test.rs}`: Added `"Jangan Perkecil Aplikasi Baru (Auto-Float)"` toggle (ON by default) in **Settings → Atelier & Tiling**, expanded `SETTINGS_H_DIP` `540 -> 596` for clean breathing room, and added `v3-31b-settings-tiling.png` render preview.
+- **Verification (Observed):**
+  - `cargo test --workspace --release`: **38 passed; 0 failed**, **0 warnings**.
+  - `cargo build --workspace --release`: exit `0`, **0 warnings**.
+  - `deploy.ps1 -SkipBuild`: deployed cleanly (`td\` intact 1 file, `v2\` rollback intact).
+  - `--render-test`: `RENDER_EXIT=0`, **46/46 PNGs** rendered; visually inspected `v3-31b-settings-tiling.png` & `v3-31-settings-window.png` (0 clipping, 0 overlap).
+  - *Not interactively tested from isolated `exebox` shell*: launching live desktop apps while Tiling WM is toggled ON on `WinSta0\Default`.
+
+## 2026-12-09 — Fix ~60px Empty Bottom Wallpaper Gap When Taskbar Is Hidden (`SPI_SETWORKAREA`)
+- **Root Cause:** On Windows 11 Build 26100, hiding `Shell_TrayWnd` via `ABM_SETSTATE(ABS_AUTOHIDE)` + `ShowWindow(SW_HIDE)` left `rcWork = 1920×1020` (`GapPx = 60` below maximized windows), exposing a 60px wallpaper strip at the bottom of the screen.
+- **Key Changes:**
+  - `island-win/src/taskbar.rs`: Saved original `rcWork` before hiding `Shell_TrayWnd`, reclaimed full primary monitor work area via `SystemParametersInfoW(SPI_SETWORKAREA, ..., SPIF_SENDCHANGE)` in `set_hidden(true)` and rate-limited (`1s`) self-healing in `enforce_hidden_if_needed()`, and safely restored `rcWork` (via saved rect or `Shell_TrayWnd` edge fallback `compute_restored_work_area`) in `restore_global()` / `Drop` / panic hook. Added unit test `restored_work_area_uses_saved_or_bottom_taskbar_fallback`.
+  - `island-core/tests/core_tests.rs`: Guarded optional local `%LOCALAPPDATA%\IslandNative\v2-settings.json` copy with `.is_ok()` so sandboxed test runs never fail with `PermissionDenied`.
+- **Verification (Observed):**
+  - `cargo test --workspace --release`: **39 passed; 0 failed**, **0 warnings**.
+  - `cargo build --workspace --release`: exit `0`, **0 warnings**.
+  - `deploy.ps1 -SkipBuild`: deployed cleanly (`td\` intact 1 file, `v2\` rollback intact).
+  - `--smoke-services`: `SMOKE_EXIT=0`, `SMOKE_FAILED=0`, `E2E_UI_CHECK: ok=true`.
+  - *Not interactively tested from isolated `exebox` shell*: live `SPI_SETWORKAREA` expansion of maximized windows on primary desktop `WinSta0\Default`.

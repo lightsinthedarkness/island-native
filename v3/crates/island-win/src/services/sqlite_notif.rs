@@ -100,12 +100,34 @@ impl UniversalNotifWatcher {
         }
     }
 
-    pub fn record_history(&mut self, item: NotificationItem) {
+    pub fn record_history(&mut self, mut item: NotificationItem) {
+        let sender_trimmed = item.sender.trim();
+        if !sender_trimmed.is_empty() {
+            if item.chat_id == 0 {
+                if let Some(prev) = self.history.iter().find(|x| {
+                    x.chat_id != 0
+                        && x.app_name.trim().eq_ignore_ascii_case(item.app_name.trim())
+                        && x.sender.trim().eq_ignore_ascii_case(sender_trimmed)
+                }) {
+                    item.chat_id = prev.chat_id;
+                }
+            } else {
+                // Backfill authoritative TDLib chat_id onto existing Toast history rows for the same sender
+                for prev in &mut self.history {
+                    if prev.chat_id == 0
+                        && prev.app_name.trim().eq_ignore_ascii_case(item.app_name.trim())
+                        && prev.sender.trim().eq_ignore_ascii_case(sender_trimmed)
+                    {
+                        prev.chat_id = item.chat_id;
+                    }
+                }
+            }
+        }
         self.history.retain(|x| {
             !(x.id == item.id
-                || (x.app_name.eq_ignore_ascii_case(&item.app_name)
-                    && x.sender.eq_ignore_ascii_case(&item.sender)
-                    && x.message.eq_ignore_ascii_case(&item.message)
+                || (x.app_name.trim().eq_ignore_ascii_case(item.app_name.trim())
+                    && x.sender.trim().eq_ignore_ascii_case(item.sender.trim())
+                    && x.message.trim().eq_ignore_ascii_case(item.message.trim())
                     && (x.timestamp_unix_ms - item.timestamp_unix_ms).abs() <= 5_000))
         });
         self.history.insert(0, item);
