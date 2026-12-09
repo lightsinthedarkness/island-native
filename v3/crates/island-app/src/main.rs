@@ -1320,11 +1320,18 @@ impl AppState {
             self.render_now();
             return;
         }
-        if !self.hits.tray_mark_all_read.is_empty()
-            && self.hits.tray_mark_all_read.contains(x_dip, y_dip)
+        if !self.hits.tray_clear_all.is_empty()
+            && self.hits.tray_clear_all.contains(x_dip, y_dip)
         {
             play_click(self.settings.sfx_enabled);
             self.sm.mark_all_read();
+            self.view.notif_history.clear();
+            if let Some(svc) = &self.services {
+                if let Ok(mut st) = svc.shared.try_lock() {
+                    st.notif_history.clear();
+                }
+            }
+            self.send_svc(ServiceCommand::ClearNotifHistory);
             self.dirty = true;
             self.render_now();
             return;
@@ -1339,6 +1346,28 @@ impl AppState {
                 play_click(self.settings.sfx_enabled);
                 if let Some(entry) = self.view.tray_icons.get(idx) {
                     activate_tray_entry(entry);
+                }
+                return;
+            }
+        }
+        for &(u_idx, r) in &self.hits.tray_unread_delete_btns.clone() {
+            if r.contains(x_dip, y_dip) {
+                play_click(self.settings.sfx_enabled);
+                if let Some(removed) = self.sm.remove_unread_at(u_idx, now_ms) {
+                    self.view.notif_history.retain(|x| {
+                        x.id != removed.id
+                            && !(removed.is_chat
+                                && x.is_chat
+                                && island_core::state_machine::same_conversation(x, &removed))
+                    });
+                    if let Some(svc) = &self.services {
+                        if let Ok(mut st) = svc.shared.try_lock() {
+                            st.notif_history = self.view.notif_history.clone();
+                        }
+                    }
+                    self.send_svc(ServiceCommand::RemoveNotifHistoryItem(removed));
+                    self.dirty = true;
+                    self.render_now();
                 }
                 return;
             }
@@ -1367,6 +1396,29 @@ impl AppState {
                     self.sm.reopen_notification(entry.item, now_ms);
                     self.sync_reply_draft_for_active_notif();
                     self.sync_target_shape();
+                    self.render_now();
+                }
+                return;
+            }
+        }
+        for &(idx, r) in &self.hits.tray_notif_delete_btns.clone() {
+            if r.contains(x_dip, y_dip) {
+                play_click(self.settings.sfx_enabled);
+                if idx < self.view.notif_history.len() {
+                    let removed = self.view.notif_history.remove(idx);
+                    self.view.notif_history.retain(|x| {
+                        x.id != removed.id
+                            && !(removed.is_chat
+                                && x.is_chat
+                                && island_core::state_machine::same_conversation(x, &removed))
+                    });
+                    if let Some(svc) = &self.services {
+                        if let Ok(mut st) = svc.shared.try_lock() {
+                            st.notif_history = self.view.notif_history.clone();
+                        }
+                    }
+                    self.send_svc(ServiceCommand::RemoveNotifHistoryItem(removed));
+                    self.dirty = true;
                     self.render_now();
                 }
                 return;

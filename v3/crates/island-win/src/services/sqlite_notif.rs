@@ -138,6 +138,28 @@ impl UniversalNotifWatcher {
         }
     }
 
+    /// Remove a single notification (or all history entries from the same chat conversation)
+    /// without resetting the SQLite high-water mark so dismissed items never reappear on future polls.
+    pub fn remove_history_item(&mut self, target: &NotificationItem) {
+        self.history.retain(|x| {
+            if x.id == target.id {
+                return false;
+            }
+            if target.is_chat
+                && x.is_chat
+                && island_core::state_machine::same_conversation(x, target)
+            {
+                return false;
+            }
+            true
+        });
+    }
+
+    /// Clear all cached notification history while keeping the SQLite high-water mark intact.
+    pub fn clear_history(&mut self) {
+        self.history.clear();
+    }
+
     /// Poll `wpndatabase.db` once and return newly arrived notifications (from ALL Windows apps).
     pub fn poll_once(&mut self) -> Vec<NotificationItem> {
         let Some(api) = &self.api else {

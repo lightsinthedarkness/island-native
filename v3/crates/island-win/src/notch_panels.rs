@@ -1650,12 +1650,12 @@ pub fn draw_tray_panel(
     fill_rounded_rect(rt, tab_i, 12.0, if v.tray_show_icons { color_rgba(44, 44, 46, ca) } else { color_rgba(28, 28, 30, ca) });
     ctx.draw_text(rt, &format!("Ikon Tray ({})", v.tray_icons.len()), tab_i, 11.0, v.tray_show_icons, color_rgba(255, 255, 255, ca), ALIGN_CENTER, true);
 
-    if !v.tray_show_icons && v.unread_chat_count > 0 {
-        let read_r = RectF::new(rect.right - 108.0, top_y, rect.right - 16.0, top_y + 24.0);
-        hits.tray_mark_all_read = read_r;
-        fill_rounded_rect(rt, read_r, 12.0, color_rgba(48, 209, 88, 0.18 * ca));
-        stroke_rounded_rect(rt, read_r, 12.0, 0.8, color_rgba(48, 209, 88, 0.45 * ca));
-        ctx.draw_text(rt, "Tandai Dibaca", read_r, 10.5, true, color_rgba(134, 239, 172, ca), ALIGN_CENTER, false);
+    if !v.tray_show_icons && (!v.unread_inbox.is_empty() || !v.notif_history.is_empty()) {
+        let clear_r = RectF::new(rect.right - 98.0, top_y, rect.right - 16.0, top_y + 24.0);
+        hits.tray_clear_all = clear_r;
+        fill_rounded_rect(rt, clear_r, 12.0, color_rgba(255, 69, 58, 0.16 * ca));
+        stroke_rounded_rect(rt, clear_r, 12.0, 0.8, color_rgba(255, 69, 58, 0.45 * ca));
+        ctx.draw_text(rt, "Hapus Semua", clear_r, 10.5, true, color_rgba(255, 138, 128, ca), ALIGN_CENTER, false);
     } else {
         let ref_r = RectF::new(rect.right - 84.0, top_y, rect.right - 16.0, top_y + 24.0);
         hits.tray_refresh = ref_r;
@@ -1680,14 +1680,16 @@ pub fn draw_tray_panel(
         }
 
         let mut shown = 0usize;
-        // 1. Render persistent Unread Chat Inbox rows first with 1-click "Balas"
+        // 1. Render persistent Unread Chat Inbox rows first with 1-click "Balas" + per-row "×" delete
         for (u_idx, entry) in v.unread_inbox.iter().enumerate() {
             if shown >= 4 {
                 break;
             }
             let n = &entry.item;
             let row = RectF::new(rect.left + 16.0, y, rect.right - 16.0, y + 34.0);
-            let reply_r = RectF::new(row.right - 56.0, row.mid_y() - 10.5, row.right - 8.0, row.mid_y() + 10.5);
+            let del_r = RectF::new(row.right - 29.0, row.mid_y() - 10.5, row.right - 8.0, row.mid_y() + 10.5);
+            let reply_r = RectF::new(del_r.left - 50.0, row.mid_y() - 10.5, del_r.left - 5.0, row.mid_y() + 10.5);
+            hits.tray_unread_delete_btns.push((u_idx, del_r));
             hits.tray_unread_reply_btns.push((u_idx, reply_r));
             hits.tray_unread_rows.push((u_idx, RectF::new(row.left, row.top, reply_r.left - 4.0, row.bottom)));
 
@@ -1702,13 +1704,19 @@ pub fn draw_tray_panel(
             fill_circle(rt, dot.right - 1.0, dot.top + 1.0, 3.0, color_rgba(56, 189, 248, ca));
 
             let title_right = if entry.unread_count > 1 {
-                let cnt_r = RectF::new(reply_r.left - 30.0, row.top + 3.0, reply_r.left - 6.0, row.top + 17.0);
+                let cnt_lbl = if entry.unread_count > 99 {
+                    "99+".to_string()
+                } else {
+                    entry.unread_count.to_string()
+                };
+                let badge_w = if entry.unread_count > 99 { 29.0 } else { 24.0 };
+                let cnt_r = RectF::new(reply_r.left - badge_w - 5.0, row.top + 3.0, reply_r.left - 5.0, row.top + 17.0);
                 fill_rounded_rect(rt, cnt_r, 7.0, color_hex(&n.accent_hex, 0.26 * ca));
                 ctx.draw_text(
                     rt,
-                    &entry.unread_count.to_string(),
+                    &cnt_lbl,
                     cnt_r,
-                    9.5,
+                    9.3,
                     true,
                     color_hex(&n.accent_hex, ca),
                     ALIGN_CENTER,
@@ -1745,6 +1753,10 @@ pub fn draw_tray_panel(
             stroke_rounded_rect(rt, reply_r, 8.0, 0.8, color_hex(&n.accent_hex, 0.62 * ca));
             ctx.draw_text(rt, "Balas", reply_r, 10.0, true, color_rgba(255, 255, 255, ca), ALIGN_CENTER, false);
 
+            fill_rounded_rect(rt, del_r, 7.0, color_rgba(255, 69, 58, 0.14 * ca));
+            stroke_rounded_rect(rt, del_r, 7.0, 0.75, color_rgba(255, 69, 58, 0.36 * ca));
+            ctx.draw_text(rt, "×", del_r, 11.5, true, color_rgba(255, 138, 128, ca), ALIGN_CENTER, false);
+
             y += 38.0;
             shown += 1;
         }
@@ -1762,8 +1774,10 @@ pub fn draw_tray_panel(
                 continue;
             }
             let row = RectF::new(rect.left + 16.0, y, rect.right - 16.0, y + 34.0);
+            let del_r = RectF::new(row.right - 29.0, row.mid_y() - 10.0, row.right - 8.0, row.mid_y() + 10.0);
+            hits.tray_notif_delete_btns.push((idx, del_r));
             let text_right = if n.is_chat {
-                let reply_r = RectF::new(row.right - 52.0, row.mid_y() - 10.0, row.right - 8.0, row.mid_y() + 10.0);
+                let reply_r = RectF::new(del_r.left - 50.0, row.mid_y() - 10.0, del_r.left - 5.0, row.mid_y() + 10.0);
                 hits.tray_notif_reply_btns.push((idx, reply_r));
                 hits.tray_notif_rects.push((idx, RectF::new(row.left, row.top, reply_r.left - 4.0, row.bottom)));
                 fill_rounded_rect(rt, row, 10.0, color_rgba(28, 28, 30, ca));
@@ -1771,10 +1785,13 @@ pub fn draw_tray_panel(
                 ctx.draw_text(rt, "Balas", reply_r, 9.8, true, color_rgba(229, 229, 234, ca), ALIGN_CENTER, false);
                 reply_r.left - 8.0
             } else {
-                hits.tray_notif_rects.push((idx, row));
+                hits.tray_notif_rects.push((idx, RectF::new(row.left, row.top, del_r.left - 4.0, row.bottom)));
                 fill_rounded_rect(rt, row, 10.0, color_rgba(28, 28, 30, ca));
-                row.right - 12.0
+                del_r.left - 8.0
             };
+
+            fill_rounded_rect(rt, del_r, 7.0, color_rgba(255, 69, 58, 0.12 * ca));
+            ctx.draw_text(rt, "×", del_r, 11.5, true, color_rgba(255, 138, 128, 0.90 * ca), ALIGN_CENTER, false);
 
             let dot = RectF::new(row.left + 10.0, row.mid_y() - 9.0, row.left + 28.0, row.mid_y() + 9.0);
             fill_rounded_rect(rt, dot, 6.0, color_hex(&n.accent_hex, 0.24 * ca));

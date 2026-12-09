@@ -98,6 +98,8 @@ pub enum ServiceCommand {
     ClearDoneTodos,
     RefreshWeather,
     ScanTrayIcons,
+    RemoveNotifHistoryItem(NotificationItem),
+    ClearNotifHistory,
     SendQuickReply {
         app_name: String,
         primary_app_id: String,
@@ -594,6 +596,20 @@ fn services_worker_loop(
                     if let Ok(mut st) = shared.lock() {
                         st.tray_icons = icons;
                         st.tray_status = status;
+                    }
+                    dirty = true;
+                }
+                ServiceCommand::RemoveNotifHistoryItem(item) => {
+                    notif_watcher.remove_history_item(&item);
+                    if let Ok(mut st) = shared.lock() {
+                        st.notif_history = notif_watcher.history.clone();
+                    }
+                    dirty = true;
+                }
+                ServiceCommand::ClearNotifHistory => {
+                    notif_watcher.clear_history();
+                    if let Ok(mut st) = shared.lock() {
+                        st.notif_history.clear();
                     }
                     dirty = true;
                 }

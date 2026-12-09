@@ -577,6 +577,39 @@ impl DynamicIslandStateMachine {
         self.unread_inbox.clear();
     }
 
+    /// Remove a single unread conversation by index from `unread_inbox` (and from `notif_queue` if queued),
+    /// returning the removed `NotificationItem` so callers can also prune matching history entries.
+    pub fn remove_unread_at(&mut self, idx: usize, now_ms: i64) -> Option<NotificationItem> {
+        if idx >= self.unread_inbox.len() {
+            return None;
+        }
+        let removed = self.unread_inbox.remove(idx).item;
+        if removed.chat_id != 0 {
+            let _ = self.mark_chat_id_read(removed.chat_id, now_ms);
+        } else if let Some(q_pos) = self
+            .notif_queue
+            .iter()
+            .position(|q| same_conversation(&q.item, &removed))
+        {
+            self.notif_queue.remove(q_pos);
+            if self.notif_queue.is_empty() {
+                self.active_notif_idx = 0;
+                self.chat_scroll_offset = 0;
+                self.active_notification = None;
+                self.notification_progress = 0.0;
+            } else if q_pos < self.active_notif_idx {
+                self.active_notif_idx = self.active_notif_idx.saturating_sub(1);
+            } else if q_pos == self.active_notif_idx {
+                self.active_notif_idx = self.active_notif_idx.min(self.notif_queue.len() - 1);
+                self.active_notification = self
+                    .notif_queue
+                    .get(self.active_notif_idx)
+                    .map(|q| q.item.clone());
+            }
+        }
+        Some(removed)
+    }
+
     /// Re-open up to `MAX_NOTIF_QUEUE` unread chats from the persistent inbox into the live Notch queue.
     /// Any live queued chats are preserved in the inbox first, and overflow beyond `MAX_NOTIF_QUEUE`
     /// remains safely in `unread_inbox`.

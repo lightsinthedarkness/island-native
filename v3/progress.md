@@ -542,3 +542,15 @@
   - `--smoke-services`: `SMOKE_EXIT=0`, `E2E_UI_CHECK: ok=true notes=[]`, `SMOKE_FAILED=0`.
   - `deploy.ps1 -SkipBuild`: deployed to `%LOCALAPPDATA%\IslandNative\v3\`, `td\` intact (`1 files`), `v2\` rollback intact (`True`).
   - *Unverified in isolated `exebox` shell:* live interactive keyboard/click/indexing UX on primary `WinSta0\Default` desktop.
+
+
+## 2026-12-09 — Tray Inbox & Notification History Per-Row Delete (`×`) + Bulk `Hapus Semua`
+- **Implemented:**
+  - `island-core/src/state_machine.rs`: Added `DynamicIslandStateMachine::remove_unread_at(idx, now_ms)` to remove a single unread conversation from `unread_inbox` and `notif_queue` without disturbing other conversations.
+  - `island-win/src/services/sqlite_notif.rs` & `services/mod.rs`: Added `UniversalNotifWatcher::remove_history_item` / `clear_history` and `ServiceCommand::{RemoveNotifHistoryItem, ClearNotifHistory}` keeping the SQLite high-water mark intact so deleted items never resurrect on future polls.
+  - `island-win/src/notch_draw.rs`, `notch_panels.rs` & `island-app/src/main.rs`: Added per-row `×` delete buttons (`tray_unread_delete_btns`, `tray_notif_delete_btns`) aligned right of `Balas`, replaced `Tandai Dibaca` with red `Hapus Semua` (`tray_clear_all`) clearing both `unread_inbox` and `notif_history` (with immediate `shared.notif_history` sync to avoid UI flicker), and capped unread badge display at `99+` so 3-digit counts never clip.
+- **Observed Verification:**
+  - `cargo build --workspace --release`: **0 errors, 0 warnings**; `cargo test --workspace --release`: **42 passed, 0 failed** (including `remove_unread_at` regression assertions).
+  - `--render-test`: `RENDER_EXIT=0`; visually verified `v3-26-panel-tray-notifs.png` (clean alignment of `Hapus Semua`, `14`, `Balas`, `×`).
+  - `--smoke-services`: `SMOKE_EXIT=0`, `E2E_UI_CHECK: ok=true notes=[]`, `SMOKE_FAILED=0`.
+  - `deploy.ps1 -SkipBuild`: deployed to `%LOCALAPPDATA%\IslandNative\v3\` (`td\` intact 1 file, `v2\` rollback intact).

@@ -595,6 +595,22 @@ pub fn run_all_surface_renders(out_dir: &Path) -> i32 {
     v.width = sh.width;
     v.height = sh.height;
     v.radius = sh.radius;
+    v.unread_inbox = vec![island_core::state_machine::UnreadChatEntry {
+        item: NotificationItem {
+            id: "u1".into(),
+            app_name: "Telegram".into(),
+            primary_app_id: "Telegram".into(),
+            sender: "Tim Ops".into(),
+            message: "Deploy selesai, semua layanan normal".into(),
+            timestamp_unix_ms: 3000,
+            is_chat: true,
+            accent_hex: "#38BDF8".into(),
+            chat_id: 202,
+        },
+        unread_count: 14,
+        history: Vec::new(),
+    }];
+    v.unread_chat_count = 14;
     v.notif_history = vec![
         NotificationItem {
             id: "h1".into(),

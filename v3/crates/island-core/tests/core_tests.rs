@@ -1142,9 +1142,20 @@ fn persistent_unread_inbox_archives_on_timeout_merges_and_reopens_cleanly() {
     assert_eq!(sm.unread_conversation_count(), 1);
     assert_eq!(sm.unread_chat_count(), 1);
 
-    // "Tandai Dibaca" clears unread inbox cleanly
+    // "Tandai Dibaca" / "Hapus Semua" clears unread inbox cleanly
     sm.mark_all_read();
     assert_eq!(sm.unread_chat_count(), 0);
+
+    // Per-row delete (`remove_unread_at`) removes only the chosen conversation and leaves the rest intact
+    assert!(sm.sync_unread_chat(mk_chat("td_d1", "Telegram", "Alpha", "Pesan A", 301), 5));
+    assert!(sm.sync_unread_chat(mk_chat("td_d2", "Telegram", "Beta", "Pesan B", 302), 3));
+    assert_eq!(sm.unread_conversation_count(), 2);
+    assert_eq!(sm.unread_chat_count(), 8);
+    let removed = sm.remove_unread_at(0, 39_000).expect("remove first unread");
+    assert!(removed.chat_id == 301 || removed.chat_id == 302);
+    assert_eq!(sm.unread_conversation_count(), 1);
+    assert!(sm.remove_unread_at(99, 39_100).is_none());
+    sm.mark_all_read();
 
     // Regression: reopen_notification preserves unread_count & never duplicates an active conversation
     assert!(sm.push_notification(mk_chat("td_9_1", "Telegram", "Dina", "Hai 1", 9), 40_000));
