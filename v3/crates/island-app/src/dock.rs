@@ -14,9 +14,10 @@ use island_win::services::launcher::{
 };
 use island_win::services::sfx::play_click;
 use island_win::system::{
-    get_cursor_pos_px, get_local_time_hhmm, get_power_snapshot, get_primary_screen_info,
-    get_window_dpi_scale, is_left_mouse_button_down, now_unix_ms, set_window_click_through,
-    to_wide, track_popup_menu_safely,
+    ensure_window_topmost, get_cursor_pos_px, get_local_time_hhmm, get_power_snapshot,
+    get_primary_screen_info, get_window_dpi_scale, is_left_mouse_button_down,
+    is_window_demoted_or_occluded, now_unix_ms, set_window_click_through, to_wide,
+    track_popup_menu_safely,
 };
 use std::ffi::c_void;
 use std::path::Path;
@@ -71,6 +72,7 @@ pub struct DockController {
     target_opacity: f64,
     last_open_shell_w: f64,
     last_cursor_move_ms: i64,
+    last_zorder_check_ms: i64,
     click_through_active: bool,
     context_menu_open: bool,
     visible_on_screen: bool,
@@ -164,6 +166,7 @@ impl DockController {
             target_opacity: init_target.target_opacity,
             last_open_shell_w: 440.0,
             last_cursor_move_ms: 0,
+            last_zorder_check_ms: 0,
             click_through_active: start_hidden,
             context_menu_open: false,
             visible_on_screen: false,
@@ -299,8 +302,29 @@ impl DockController {
                     let _ = ShowWindow(self.hwnd, SW_HIDE);
                 }
                 self.visible_on_screen = false;
+                island_win::log_info(&format!(
+                    "Dock hidden (dock_visible={} fullscreen={})",
+                    settings.dock_visible, fullscreen_hidden
+                ));
             }
             return action;
+        }
+
+        // Self-heal Dock visibility & HWND_TOPMOST Z-order if externally hidden or occluded by another topmost window
+        if self.visible_on_screen
+            && !self.context_menu_open
+            && now_ms - self.last_zorder_check_ms >= 1_200
+        {
+            self.last_zorder_check_ms = now_ms;
+            unsafe {
+                if !IsWindowVisible(self.hwnd).as_bool() {
+                    self.visible_on_screen = false;
+                    self.full_dirty = true;
+                    self.dirty = true;
+                } else if is_window_demoted_or_occluded(self.hwnd) {
+                    ensure_window_topmost(self.hwnd);
+                }
+            }
         }
 
         // Handle pending mouse clicks from dock_wnd_proc
@@ -436,6 +460,7 @@ impl DockController {
             self.click_through_active = target.is_hidden;
             set_window_click_through(self.hwnd, target.is_hidden);
             if !target.is_hidden {
+                ensure_window_topmost(self.hwnd);
                 self.refresh_apps(settings, now_ms, true);
             }
         }
@@ -590,7 +615,7 @@ impl DockController {
             Some(&self.dirty_region)
         };
         let mut new_hits = DockHitMap::default();
-        let _ = surface.render_dirty_and_present(
+        let present_res = surface.render_dirty_and_present(
             self.hwnd,
             win_x_px,
             win_y_px,
@@ -601,6 +626,25 @@ impl DockController {
                 new_hits = draw_dock_frame(rt, ctx, cw as f32, ch as f32, settings, view);
             },
         );
+        if let Err(err) = present_res {
+            island_win::log_err(&format!(
+                "Dock render_dirty_and_present failed: {err:?}; recreating surface"
+            ));
+            if let Ok(rebuilt) = LayeredSurface::new(d2d, cw, ch, self.dpi_scale) {
+                *surface = rebuilt;
+                let _ = surface.render_dirty_and_present(
+                    self.hwnd,
+                    win_x_px,
+                    win_y_px,
+                    255,
+                    None,
+                    d2d,
+                    |rt, ctx| {
+                        new_hits = draw_dock_frame(rt, ctx, cw as f32, ch as f32, settings, view);
+                    },
+                );
+            }
+        }
         self.hits = new_hits;
         self.dirty_region.clear();
         self.full_dirty = false;
@@ -608,7 +652,12 @@ impl DockController {
             unsafe {
                 let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
             }
+            ensure_window_topmost(self.hwnd);
             self.visible_on_screen = true;
+            island_win::log_info(&format!(
+                "Dock shown (peek={} x={} y={} dpi={:.2})",
+                self.view.is_peek_hidden, win_x_px, win_y_px, self.dpi_scale
+            ));
         }
         self.dirty = false;
     }
@@ -858,6 +907,11 @@ unsafe extern "system" fn dock_wnd_proc(
         if !cs.is_null() {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, (*cs).lpCreateParams as isize);
         }
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    // Only borrow `&mut DockWndEvent` for mouse clicks so synchronous Win32 calls (ShowWindow / SetWindowPos)
+    // inside DockController never alias `self.wnd_ev`.
+    if !matches!(msg, WM_LBUTTONUP | WM_RBUTTONUP) {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut DockWndEvent;

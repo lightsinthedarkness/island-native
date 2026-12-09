@@ -1,6 +1,6 @@
 #![windows_subsystem = "windows"]
 
-use island_core::parsers::{parse_tdlib_incoming_message, KnownChat};
+use island_core::parsers::{extract_tdlib_message_text, parse_tdlib_incoming_message, KnownChat};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -177,6 +177,41 @@ struct StatusPayload {
     qr_link: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChatScope {
+    Private,
+    Group,
+    Channel,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ScopeMuteDefaults {
+    private_muted: bool,
+    group_muted: bool,
+    channel_muted: bool,
+}
+
+impl ScopeMuteDefaults {
+    fn is_muted(&self, scope: ChatScope) -> bool {
+        match scope {
+            ChatScope::Private => self.private_muted,
+            ChatScope::Group => self.group_muted,
+            ChatScope::Channel => self.channel_muted,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ChatTrack {
+    scope: ChatScope,
+    use_default_mute_for: bool,
+    mute_for: i64,
+    unread_count: u32,
+    unread_mention_count: u32,
+    /// Latest incoming message snapshot: `(msg_id, ts_ms, text)`.
+    last_incoming: Option<(i64, i64, String)>,
+}
+
 struct SharedTdState {
     client_id: i32,
     auth_state: String,
@@ -188,6 +223,8 @@ struct SharedTdState {
     api_hash: String,
     phone: String,
     chats: HashMap<i64, KnownChat>,
+    chat_tracks: HashMap<i64, ChatTrack>,
+    scope_mutes: ScopeMuteDefaults,
     load_chats_pages: u8,
     send_seq: u64,
 }
@@ -195,6 +232,14 @@ struct SharedTdState {
 impl SharedTdState {
     fn is_ready(&self) -> bool {
         self.auth_state == "authorizationStateReady"
+    }
+
+    fn effective_is_muted(&self, track: &ChatTrack) -> bool {
+        if track.use_default_mute_for {
+            self.scope_mutes.is_muted(track.scope)
+        } else {
+            track.mute_for > 0
+        }
     }
 
     fn status_payload(&self) -> StatusPayload {
@@ -208,6 +253,82 @@ impl SharedTdState {
             phone: self.phone.clone(),
             qr_link: self.qr_link.clone(),
         }
+    }
+}
+
+fn emit_unread_sync_if_eligible(
+    out_lock: &Mutex<io::Stdout>,
+    st: &SharedTdState,
+    cid: i64,
+    allow_emit_read: bool,
+) {
+    let Some(track) = st.chat_tracks.get(&cid) else {
+        return;
+    };
+    let is_muted = st.effective_is_muted(track);
+    if track.unread_count == 0 || (is_muted && track.unread_mention_count == 0) {
+        if allow_emit_read {
+            emit_json(
+                out_lock,
+                &json!({
+                    "event": "chat_read",
+                    "chat_id": cid,
+                }),
+            );
+        }
+        return;
+    }
+    let Some((msg_id, ts_ms, text)) = &track.last_incoming else {
+        return;
+    };
+    let title = st
+        .chats
+        .get(&cid)
+        .map(|c| c.title.as_str())
+        .filter(|t| !t.trim().is_empty())
+        .unwrap_or("Telegram");
+    emit_json(
+        out_lock,
+        &json!({
+            "event": "unread_sync",
+            "id": format!("td_{}_{}", cid, msg_id),
+            "app_name": "Telegram",
+            "primary_app_id": "Telegram.TelegramDesktop",
+            "sender": title,
+            "message": text,
+            "timestamp_unix_ms": ts_ms,
+            "is_chat": true,
+            "accent_hex": "#38BDF8",
+            "chat_id": cid,
+            "unread_count": track.unread_count,
+        }),
+    );
+}
+
+fn parse_incoming_last_msg(msg: &Value) -> Option<(i64, i64, String)> {
+    if msg.get("is_outgoing").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
+    let content = msg.get("content")?;
+    let text = extract_tdlib_message_text(content)?;
+    let msg_date = msg.get("date").and_then(Value::as_i64).unwrap_or(0);
+    let ts_ms = msg_date.saturating_mul(1000);
+    let msg_id = msg.get("id").and_then(Value::as_i64).unwrap_or(ts_ms);
+    Some((msg_id, ts_ms, text))
+}
+
+fn chat_scope_from_td_chat(chat: &Value) -> ChatScope {
+    let ty = chat.get("type");
+    match ty.and_then(|t| t.get("@type")).and_then(Value::as_str) {
+        Some("chatTypePrivate") | Some("chatTypeSecret") => ChatScope::Private,
+        Some("chatTypeSupergroup") => {
+            if ty.and_then(|t| t.get("is_channel")).and_then(Value::as_bool) == Some(true) {
+                ChatScope::Channel
+            } else {
+                ChatScope::Group
+            }
+        }
+        _ => ChatScope::Group,
     }
 }
 
@@ -415,6 +536,8 @@ fn main() {
         api_hash,
         phone,
         chats: HashMap::new(),
+        chat_tracks: HashMap::new(),
+        scope_mutes: ScopeMuteDefaults::default(),
         load_chats_pages: 0,
         send_seq: 0,
     }));
@@ -514,6 +637,21 @@ fn main() {
                                 st.prefer_qr = false;
                                 st.qr_link.clear();
                                 st.load_chats_pages = 1;
+                                for scope in [
+                                    "notificationSettingsScopePrivateChats",
+                                    "notificationSettingsScopeGroupChats",
+                                    "notificationSettingsScopeChannelChats",
+                                ] {
+                                    api_rx.send_json(
+                                        st.client_id,
+                                        &json!({
+                                            "@type": "getScopeNotificationSettings",
+                                            "scope": { "@type": scope },
+                                            "@extra": format!("scope_mute:{}", scope),
+                                        })
+                                        .to_string(),
+                                    );
+                                }
                                 api_rx.send_json(
                                     st.client_id,
                                     "{\"@type\":\"loadChats\",\"limit\":50,\"@extra\":\"load_chats\"}",
@@ -531,6 +669,7 @@ fn main() {
                                 st.client_id = -1;
                                 st.params_sent = false;
                                 st.chats.clear();
+                                st.chat_tracks.clear();
                                 st.load_chats_pages = 0;
                             }
                             _ => {}
@@ -609,6 +748,162 @@ fn main() {
                             }
                         }
                     }
+                    "scopeNotificationSettings" => {
+                        let extra = val.get("@extra").and_then(Value::as_str).unwrap_or("");
+                        if let Some(scope_ty) = extra.strip_prefix("scope_mute:") {
+                            let muted = val.get("mute_for").and_then(Value::as_i64).unwrap_or(0) > 0;
+                            let target_scope = match scope_ty {
+                                "notificationSettingsScopePrivateChats" => {
+                                    st.scope_mutes.private_muted = muted;
+                                    Some(ChatScope::Private)
+                                }
+                                "notificationSettingsScopeGroupChats" => {
+                                    st.scope_mutes.group_muted = muted;
+                                    Some(ChatScope::Group)
+                                }
+                                "notificationSettingsScopeChannelChats" => {
+                                    st.scope_mutes.channel_muted = muted;
+                                    Some(ChatScope::Channel)
+                                }
+                                _ => None,
+                            };
+                            if let Some(sc) = target_scope {
+                                let affected: Vec<i64> = st
+                                    .chat_tracks
+                                    .iter()
+                                    .filter(|(_, t)| t.scope == sc && t.use_default_mute_for)
+                                    .map(|(&cid, _)| cid)
+                                    .collect();
+                                for cid in affected {
+                                    if let Some(track) = st.chat_tracks.get(&cid).cloned() {
+                                        let eff = st.effective_is_muted(&track);
+                                        if let Some(kc) = st.chats.get_mut(&cid) {
+                                            kc.is_muted = eff;
+                                        }
+                                        emit_unread_sync_if_eligible(&out_rx, &st, cid, eff);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    "updateScopeNotificationSettings" => {
+                        let scope_ty = val
+                            .get("scope")
+                            .and_then(|s| s.get("@type"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let muted = val
+                            .get("notification_settings")
+                            .and_then(|ns| ns.get("mute_for"))
+                            .and_then(Value::as_i64)
+                            .unwrap_or(0)
+                            > 0;
+                        let target_scope = match scope_ty {
+                            "notificationSettingsScopePrivateChats" => {
+                                st.scope_mutes.private_muted = muted;
+                                Some(ChatScope::Private)
+                            }
+                            "notificationSettingsScopeGroupChats" => {
+                                st.scope_mutes.group_muted = muted;
+                                Some(ChatScope::Group)
+                            }
+                            "notificationSettingsScopeChannelChats" => {
+                                st.scope_mutes.channel_muted = muted;
+                                Some(ChatScope::Channel)
+                            }
+                            _ => None,
+                        };
+                        if let Some(sc) = target_scope {
+                            let affected: Vec<i64> = st
+                                .chat_tracks
+                                .iter()
+                                .filter(|(_, t)| t.scope == sc && t.use_default_mute_for)
+                                .map(|(&cid, _)| cid)
+                                .collect();
+                            for cid in affected {
+                                if let Some(track) = st.chat_tracks.get(&cid).cloned() {
+                                    let eff = st.effective_is_muted(&track);
+                                    if let Some(kc) = st.chats.get_mut(&cid) {
+                                        kc.is_muted = eff;
+                                    }
+                                    emit_unread_sync_if_eligible(&out_rx, &st, cid, eff);
+                                }
+                            }
+                        }
+                    }
+                    "updateChatNotificationSettings" => {
+                        if let Some(cid) = val.get("chat_id").and_then(Value::as_i64) {
+                            let ns = val.get("notification_settings");
+                            let use_default = ns
+                                .and_then(|n| n.get("use_default_mute_for"))
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            let mute_for = ns
+                                .and_then(|n| n.get("mute_for"))
+                                .and_then(Value::as_i64)
+                                .unwrap_or(0);
+                            if let Some(track) = st.chat_tracks.get_mut(&cid) {
+                                track.use_default_mute_for = use_default;
+                                track.mute_for = mute_for;
+                                let snapshot = track.clone();
+                                let eff = st.effective_is_muted(&snapshot);
+                                if let Some(kc) = st.chats.get_mut(&cid) {
+                                    kc.is_muted = eff;
+                                }
+                                // Only emit chat_read when a chat becomes muted (never because unread_count == 0)
+                                emit_unread_sync_if_eligible(&out_rx, &st, cid, eff);
+                            } else if let Some(kc) = st.chats.get_mut(&cid) {
+                                kc.is_muted = mute_for > 0;
+                            }
+                        }
+                    }
+                    "updateChatLastMessage" => {
+                        if let Some(cid) = val.get("chat_id").and_then(Value::as_i64) {
+                            let next_last = val
+                                .get("last_message")
+                                .and_then(parse_incoming_last_msg);
+                            if let Some(track) = st.chat_tracks.get_mut(&cid) {
+                                track.last_incoming = next_last;
+                                // NEVER emit chat_read from updateChatLastMessage! TDLib fires this
+                                // right after updateNewMessage before updateChatReadInbox updates unread_count.
+                                emit_unread_sync_if_eligible(&out_rx, &st, cid, false);
+                            }
+                        }
+                    }
+                    "updateChatReadInbox" => {
+                        if let Some(cid) = val.get("chat_id").and_then(Value::as_i64) {
+                            let unread = val
+                                .get("unread_count")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0)
+                                .min(u32::MAX as u64) as u32;
+                            if let Some(track) = st.chat_tracks.get_mut(&cid) {
+                                track.unread_count = unread;
+                                emit_unread_sync_if_eligible(&out_rx, &st, cid, unread == 0);
+                            } else if unread == 0 {
+                                emit_json(
+                                    &out_rx,
+                                    &json!({
+                                        "event": "chat_read",
+                                        "chat_id": cid,
+                                    }),
+                                );
+                            }
+                        }
+                    }
+                    "updateChatUnreadMentionCount" => {
+                        if let Some(cid) = val.get("chat_id").and_then(Value::as_i64) {
+                            let mentions = val
+                                .get("unread_mention_count")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0)
+                                .min(u32::MAX as u64) as u32;
+                            if let Some(track) = st.chat_tracks.get_mut(&cid) {
+                                track.unread_mention_count = mentions;
+                                emit_unread_sync_if_eligible(&out_rx, &st, cid, false);
+                            }
+                        }
+                    }
                     "updateNewChat" => {
                         if let Some(chat) = val.get("chat") {
                             if let Some(cid) = chat.get("id").and_then(Value::as_i64) {
@@ -617,19 +912,70 @@ fn main() {
                                     .and_then(Value::as_str)
                                     .unwrap_or("Telegram")
                                     .to_string();
-                                let is_private = chat
-                                    .get("type")
-                                    .and_then(|t| t.get("@type"))
-                                    .and_then(Value::as_str)
-                                    == Some("chatTypePrivate");
-                                st.chats.insert(cid, KnownChat { title, is_private });
+                                let scope = chat_scope_from_td_chat(chat);
+                                let is_private = scope == ChatScope::Private;
+                                let ns = chat.get("notification_settings");
+                                let use_default_mute_for = ns
+                                    .and_then(|n| n.get("use_default_mute_for"))
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false);
+                                let mute_for = ns
+                                    .and_then(|n| n.get("mute_for"))
+                                    .and_then(Value::as_i64)
+                                    .unwrap_or(0);
+                                let unread_count = chat
+                                    .get("unread_count")
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(0)
+                                    .min(u32::MAX as u64) as u32;
+                                let unread_mention_count = chat
+                                    .get("unread_mention_count")
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(0)
+                                    .min(u32::MAX as u64) as u32;
+                                let last_incoming = chat
+                                    .get("last_message")
+                                    .and_then(parse_incoming_last_msg);
+                                let track = ChatTrack {
+                                    scope,
+                                    use_default_mute_for,
+                                    mute_for,
+                                    unread_count,
+                                    unread_mention_count,
+                                    last_incoming,
+                                };
+                                let is_muted = st.effective_is_muted(&track);
+                                st.chats.insert(
+                                    cid,
+                                    KnownChat {
+                                        title,
+                                        is_private,
+                                        is_muted,
+                                    },
+                                );
+                                st.chat_tracks.insert(cid, track);
+                                if unread_count > 0 {
+                                    emit_unread_sync_if_eligible(&out_rx, &st, cid, false);
+                                }
                             }
                         }
                     }
                     "updateNewMessage" => {
                         if let Some(msg) = val.get("message") {
+                            let is_outgoing =
+                                msg.get("is_outgoing").and_then(Value::as_bool) == Some(true);
+                            let cid = msg.get("chat_id").and_then(Value::as_i64).unwrap_or(0);
+                            if !is_outgoing && cid != 0 {
+                                if let Some(track) = st.chat_tracks.get_mut(&cid) {
+                                    if let Some(last) = parse_incoming_last_msg(msg) {
+                                        track.last_incoming = Some(last);
+                                    }
+                                    track.unread_count = track.unread_count.saturating_add(1);
+                                }
+                            }
+                            let now_s = now_unix_sec();
                             if let Some(item) =
-                                parse_tdlib_incoming_message(msg, &st.chats, Some(now_unix_sec()))
+                                parse_tdlib_incoming_message(msg, &st.chats, Some(now_s))
                             {
                                 emit_json(
                                     &out_rx,
@@ -644,6 +990,27 @@ fn main() {
                                         "is_chat": item.is_chat,
                                         "accent_hex": item.accent_hex,
                                         "chat_id": item.chat_id,
+                                    }),
+                                );
+                            } else if !is_outgoing && cid != 0 {
+                                let date = msg.get("date").and_then(Value::as_i64).unwrap_or(0);
+                                let muted = st.chats.get(&cid).map(|c| c.is_muted).unwrap_or(false);
+                                let ctype = msg
+                                    .get("content")
+                                    .and_then(|c| c.get("@type"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("none");
+                                emit_json(
+                                    &out_rx,
+                                    &json!({
+                                        "event": "diag",
+                                        "msg": format!(
+                                            "TDLib skipped chat_id={} muted={} age_s={} ctype={}",
+                                            cid,
+                                            muted,
+                                            if date > 0 { now_s - date } else { -1 },
+                                            ctype
+                                        ),
                                     }),
                                 );
                             }
@@ -820,6 +1187,7 @@ fn main() {
             InCmd::ResetSession => {
                 if let Ok(mut st) = state.lock() {
                     st.chats.clear();
+                    st.chat_tracks.clear();
                     st.load_chats_pages = 0;
                     if st.client_id >= 0 {
                         api.send_json(st.client_id, "{\"@type\":\"logOut\"}");
@@ -856,6 +1224,7 @@ mod tests {
             KnownChat {
                 title: "Rina".into(),
                 is_private: true,
+                is_muted: false,
             },
         );
         chats.insert(
@@ -863,6 +1232,7 @@ mod tests {
             KnownChat {
                 title: "Rina".into(),
                 is_private: false,
+                is_muted: false,
             },
         );
         chats.insert(
@@ -870,6 +1240,7 @@ mod tests {
             KnownChat {
                 title: "Budi Dev".into(),
                 is_private: true,
+                is_muted: false,
             },
         );
         chats.insert(
@@ -877,6 +1248,7 @@ mod tests {
             KnownChat {
                 title: "Al".into(),
                 is_private: true,
+                is_muted: false,
             },
         );
         chats.insert(
@@ -884,6 +1256,7 @@ mod tests {
             KnownChat {
                 title: "Dup".into(),
                 is_private: true,
+                is_muted: false,
             },
         );
         chats.insert(
@@ -891,6 +1264,7 @@ mod tests {
             KnownChat {
                 title: "Dup".into(),
                 is_private: true,
+                is_muted: false,
             },
         );
         // Exact private match wins over group with same name
@@ -903,5 +1277,58 @@ mod tests {
         // Never pick randomly between two contacts with identical display name
         assert_eq!(resolve_chat_id_by_sender(&chats, "Dup"), 0);
         assert_eq!(resolve_chat_id_by_sender(&chats, ""), 0);
+    }
+
+    #[test]
+    fn effective_is_muted_ignores_stale_mute_for_when_use_default_is_true() {
+        let st = SharedTdState {
+            client_id: -1,
+            auth_state: String::new(),
+            status: String::new(),
+            qr_link: String::new(),
+            params_sent: false,
+            prefer_qr: false,
+            api_id: 0,
+            api_hash: String::new(),
+            phone: String::new(),
+            chats: HashMap::new(),
+            chat_tracks: HashMap::new(),
+            scope_mutes: ScopeMuteDefaults {
+                private_muted: false,
+                group_muted: true,
+                channel_muted: false,
+            },
+            load_chats_pages: 0,
+            send_seq: 0,
+        };
+        let private_default_with_stale_mute = ChatTrack {
+            scope: ChatScope::Private,
+            use_default_mute_for: true,
+            mute_for: 2_147_483_647,
+            unread_count: 1,
+            unread_mention_count: 0,
+            last_incoming: None,
+        };
+        assert!(!st.effective_is_muted(&private_default_with_stale_mute));
+
+        let group_default = ChatTrack {
+            scope: ChatScope::Group,
+            use_default_mute_for: true,
+            mute_for: 0,
+            unread_count: 1,
+            unread_mention_count: 0,
+            last_incoming: None,
+        };
+        assert!(st.effective_is_muted(&group_default));
+
+        let group_override_unmuted = ChatTrack {
+            scope: ChatScope::Group,
+            use_default_mute_for: false,
+            mute_for: 0,
+            unread_count: 1,
+            unread_mention_count: 0,
+            last_incoming: None,
+        };
+        assert!(!st.effective_is_muted(&group_override_unmuted));
     }
 }

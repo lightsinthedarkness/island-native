@@ -140,6 +140,16 @@ pub struct PendingApproval {
     pub responder: Arc<Mutex<Option<Sender<AgentDecision>>>>,
 }
 
+#[derive(Debug, Clone)]
+pub enum PendingNotifEvent {
+    Live(NotificationItem),
+    UnreadSync {
+        item: NotificationItem,
+        unread_count: u32,
+    },
+    ChatRead(i64),
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ServiceSharedState {
     pub media: MediaSnapshot,
@@ -168,8 +178,8 @@ pub struct ServiceSharedState {
     pub app_audio_sessions: Vec<AppAudioSession>,
     pub virtual_desktops: VirtualDesktopSnapshot,
     pub td_status: TdStatusSnapshot,
-    // Queued one-shot events consumed by UI thread
-    pub pending_notifs: Vec<NotificationItem>,
+    // Chronological one-shot notification events consumed by UI thread in exact arrival order
+    pub pending_notif_events: Vec<PendingNotifEvent>,
     pub pending_huds: Vec<HudEvent>,
     pub pending_alerts: Vec<DeviceAlertEvent>,
     pub pending_reply_errors: Vec<String>,
@@ -997,18 +1007,53 @@ fn services_worker_loop(
         while let Ok(ev) = td_rx.try_recv() {
             match ev {
                 TdIpcEvent::Status(snap) => {
+                    let changed = shared
+                        .lock()
+                        .ok()
+                        .map(|st| st.td_status.state != snap.state || st.td_status.ready != snap.ready)
+                        .unwrap_or(true);
+                    if changed {
+                        crate::log_info(&format!(
+                            "TDLib status state={} ready={}",
+                            snap.state, snap.ready
+                        ));
+                    }
                     if let Ok(mut st) = shared.lock() {
                         st.td_status = snap;
                     }
                     dirty = true;
                 }
                 TdIpcEvent::Message(item) => {
+                    crate::log_info(&format!(
+                        "TDLib live msg chat_id={} id={}",
+                        item.chat_id, item.id
+                    ));
                     notif_watcher.record_history(item.clone());
                     if let Ok(mut st) = shared.lock() {
                         st.notif_history = notif_watcher.history.clone();
-                        st.pending_notifs.push(item);
+                        st.pending_notif_events.push(PendingNotifEvent::Live(item));
                     }
                     dirty = true;
+                }
+                TdIpcEvent::UnreadSync { item, unread_count } => {
+                    notif_watcher.record_history(item.clone());
+                    if let Ok(mut st) = shared.lock() {
+                        st.notif_history = notif_watcher.history.clone();
+                        st.pending_notif_events.push(PendingNotifEvent::UnreadSync {
+                            item,
+                            unread_count,
+                        });
+                    }
+                    dirty = true;
+                }
+                TdIpcEvent::ChatRead { chat_id } => {
+                    if let Ok(mut st) = shared.lock() {
+                        st.pending_notif_events.push(PendingNotifEvent::ChatRead(chat_id));
+                    }
+                    dirty = true;
+                }
+                TdIpcEvent::Diag(msg) => {
+                    crate::log_info(&msg);
                 }
                 TdIpcEvent::SendResult { chat_id, ok, error } => {
                     if ok {
@@ -1128,7 +1173,8 @@ fn services_worker_loop(
             if !arrived.is_empty() {
                 if let Ok(mut st) = shared.lock() {
                     st.notif_history = notif_watcher.history.clone();
-                    st.pending_notifs.extend(arrived);
+                    st.pending_notif_events
+                        .extend(arrived.into_iter().map(PendingNotifEvent::Live));
                     dirty = true;
                 }
             }
@@ -1210,7 +1256,8 @@ fn services_worker_loop(
                     }
                     if let Ok(mut st) = shared.lock() {
                         st.notif_history = notif_watcher.history.clone();
-                        st.pending_notifs.extend(items);
+                        st.pending_notif_events
+                            .extend(items.into_iter().map(PendingNotifEvent::Live));
                     }
                     dirty = true;
                 }

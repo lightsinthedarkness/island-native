@@ -166,13 +166,14 @@ fn v2_parity_dock_bottom_edge_and_zero_delay_auto_hide() {
 // =========================================================================
 
 #[test]
-fn tdlib_filters_outgoing_channel_stale_groups_bots_and_777000() {
+fn tdlib_accepts_all_unmuted_chats_and_syncs_startup_unread_respecting_mute() {
     let mut chats = HashMap::new();
     chats.insert(
         101,
         KnownChat {
             title: "Rina".into(),
             is_private: true,
+            is_muted: false,
         },
     );
     chats.insert(
@@ -180,6 +181,15 @@ fn tdlib_filters_outgoing_channel_stale_groups_bots_and_777000() {
         KnownChat {
             title: "Dev Group".into(),
             is_private: false,
+            is_muted: false,
+        },
+    );
+    chats.insert(
+        -100303,
+        KnownChat {
+            title: "Muted Group".into(),
+            is_private: false,
+            is_muted: true,
         },
     );
     chats.insert(
@@ -187,11 +197,20 @@ fn tdlib_filters_outgoing_channel_stale_groups_bots_and_777000() {
         KnownChat {
             title: "NotifierBot".into(),
             is_private: true,
+            is_muted: false,
+        },
+    );
+    chats.insert(
+        -100999,
+        KnownChat {
+            title: "Tech Channel".into(),
+            is_private: false,
+            is_muted: false,
         },
     );
     let now = 1_700_000_000_i64;
 
-    // Valid private chat
+    // 1. Valid private chat
     let ok = json!({
         "is_outgoing": false,
         "chat_id": 101,
@@ -199,69 +218,138 @@ fn tdlib_filters_outgoing_channel_stale_groups_bots_and_777000() {
         "date": now - 10,
         "content": { "@type": "messageText", "text": { "text": "halo bang" } }
     });
-    let parsed = parse_tdlib_incoming_message(&ok, &chats, Some(now)).expect("should accept");
+    let parsed = parse_tdlib_incoming_message(&ok, &chats, Some(now)).expect("private ok");
     assert_eq!(parsed.sender, "Rina");
     assert_eq!(parsed.message, "halo bang");
     assert_eq!(parsed.chat_id, 101);
 
-    // Outgoing rejected
+    // 2. Outgoing rejected
     let outgoing = json!({
         "is_outgoing": true, "chat_id": 101, "date": now,
         "content": { "@type": "messageText", "text": { "text": "sent" } }
     });
     assert!(parse_tdlib_incoming_message(&outgoing, &chats, Some(now)).is_none());
 
-    // Channel post rejected
-    let chan = json!({
-        "is_outgoing": false, "chat_id": -100999, "is_channel_post": true, "date": now,
-        "contains_unread_mention": true,
-        "content": { "@type": "messageText", "text": { "text": "news" } }
-    });
-    assert!(parse_tdlib_incoming_message(&chan, &chats, Some(now)).is_none());
-
-    // Stale > 120s rejected
+    // 3. Stale > 120s rejected
     let stale = json!({
         "is_outgoing": false, "chat_id": 101, "date": now - 180,
         "content": { "@type": "messageText", "text": { "text": "old" } }
     });
     assert!(parse_tdlib_incoming_message(&stale, &chats, Some(now)).is_none());
 
-    // Group without mention rejected; group with mention accepted
-    let grp_no_mention = json!({
+    // 4. Unmuted channel, group, bot, and 777000 ALL accepted
+    let chan = json!({
+        "is_outgoing": false, "chat_id": -100999, "is_channel_post": true, "date": now,
+        "content": { "@type": "messageText", "text": { "text": "release v4.0!" } }
+    });
+    let ch = parse_tdlib_incoming_message(&chan, &chats, Some(now)).expect("unmuted channel ok");
+    assert_eq!(ch.sender, "Tech Channel");
+
+    let grp = json!({
         "is_outgoing": false, "chat_id": -100202, "date": now,
         "contains_unread_mention": false,
-        "content": { "@type": "messageText", "text": { "text": "random chat" } }
+        "content": { "@type": "messageText", "text": { "text": "deploy selesai" } }
     });
-    assert!(parse_tdlib_incoming_message(&grp_no_mention, &chats, Some(now)).is_none());
+    assert!(parse_tdlib_incoming_message(&grp, &chats, Some(now)).is_some());
 
-    let grp_mention = json!({
-        "is_outgoing": false, "chat_id": -100202, "date": now,
+    let bot_msg = json!({
+        "is_outgoing": false, "chat_id": 303, "date": now,
+        "content": { "@type": "messageText", "text": { "text": "server alert" } }
+    });
+    let bm = parse_tdlib_incoming_message(&bot_msg, &chats, Some(now)).expect("bot ok");
+    assert_eq!(bm.sender, "NotifierBot");
+
+    let svc = json!({
+        "is_outgoing": false, "chat_id": 777000, "date": now,
+        "content": { "@type": "messageText", "text": { "text": "Login code: 12345" } }
+    });
+    assert!(parse_tdlib_incoming_message(&svc, &chats, Some(now)).is_some());
+
+    // 5. Muted group rejected WITHOUT mention, accepted WITH mention
+    let muted_no_mention = json!({
+        "is_outgoing": false, "chat_id": -100303, "date": now,
+        "contains_unread_mention": false,
+        "content": { "@type": "messageText", "text": { "text": "muted noise" } }
+    });
+    assert!(parse_tdlib_incoming_message(&muted_no_mention, &chats, Some(now)).is_none());
+
+    let muted_mention = json!({
+        "is_outgoing": false, "chat_id": -100303, "date": now,
         "contains_unread_mention": true,
         "content": { "@type": "messagePhoto" }
     });
-    let gm = parse_tdlib_incoming_message(&grp_mention, &chats, Some(now)).expect("mention ok");
-    assert_eq!(gm.message, "[Foto]");
+    let mm = parse_tdlib_incoming_message(&muted_mention, &chats, Some(now)).expect("mention ok");
+    assert_eq!(mm.message, "[Foto]");
 
-    // Unknown negative chat_id without mention rejected
-    let unknown_neg = json!({
-        "is_outgoing": false, "chat_id": -999999, "date": now,
-        "content": { "@type": "messageText", "text": { "text": "noise" } }
+    // 6. Startup unread sync: parses unmuted unread chats, skips muted/outgoing, syncs & clears on read
+    let unread_bot = json!({
+        "id": 303,
+        "title": "NotifierBot",
+        "unread_count": 3,
+        "unread_mention_count": 0,
+        "notification_settings": { "mute_for": 0 },
+        "last_message": {
+            "id": 5001,
+            "is_outgoing": false,
+            "date": now - 300,
+            "content": { "@type": "messageText", "text": { "text": "Build green" } }
+        }
     });
-    assert!(parse_tdlib_incoming_message(&unknown_neg, &chats, Some(now)).is_none());
+    let muted_chan = json!({
+        "id": -100888,
+        "title": "Noisy Muted Channel",
+        "unread_count": 99,
+        "unread_mention_count": 0,
+        "notification_settings": { "mute_for": 2147483647 },
+        "last_message": {
+            "id": 6001,
+            "is_outgoing": false,
+            "date": now - 60,
+            "content": { "@type": "messageText", "text": { "text": "spam" } }
+        }
+    });
+    assert!(parse_tdlib_unread_chat(&muted_chan).is_none());
+    assert!(parse_tdlib_unread_chat_with_mute(&unread_bot, true).is_none());
+    let (item, cnt) = parse_tdlib_unread_chat(&unread_bot).expect("unread bot synced");
+    assert_eq!(cnt, 3);
+    assert_eq!(item.sender, "NotifierBot");
+    assert_eq!(item.id, "td_303_5001");
 
-    // 777000 service chat rejected
-    let svc = json!({
-        "is_outgoing": false, "chat_id": 777000, "date": now,
-        "content": { "@type": "messageText", "text": { "text": "login code" } }
-    });
-    assert!(parse_tdlib_incoming_message(&svc, &chats, Some(now)).is_none());
+    let mut sm = DynamicIslandStateMachine::default();
+    assert!(sm.sync_unread_chat(item.clone(), cnt));
+    assert_eq!(sm.unread_chat_count(), 3);
+    assert_eq!(sm.unread_inbox().len(), 1);
 
-    // Bot chat rejected
-    let bot_msg = json!({
-        "is_outgoing": false, "chat_id": 303, "date": now,
-        "content": { "@type": "messageText", "text": { "text": "alert" } }
-    });
-    assert!(parse_tdlib_incoming_message(&bot_msg, &chats, Some(now)).is_none());
+    // 7. Regression: live push for SAME TDLib msg_id after startup sync must NOT double-count or duplicate bubble!
+    assert!(sm.push_notification(item.clone(), 20_000));
+    assert_eq!(sm.active_notif_burst_count(), 3);
+    assert_eq!(sm.active_chat_history().len(), 1);
+
+    // 8. Regression: external read (updateChatReadInbox unread=0) while active in notif_queue
+    //    must dismiss from queue so timeout NEVER resurrects it into unread_inbox!
+    assert!(sm.mark_chat_id_read(303, 21_000));
+    assert_eq!(sm.notif_queue_len(), 0);
+    assert_eq!(sm.unread_chat_count(), 0);
+    assert_eq!(sm.current_surface, IslandSurface::Idle);
+
+    // 9. Regression: sync_unread_chat backfills active_notification.chat_id when Toast arrived first with chat_id=0
+    let toast_first = NotificationItem {
+        id: "9901".into(),
+        app_name: "Telegram".into(),
+        primary_app_id: "Telegram.TelegramDesktop".into(),
+        sender: "NotifierBot".into(),
+        message: "Build green".into(),
+        timestamp_unix_ms: 25_000,
+        is_chat: true,
+        accent_hex: "#38BDF8".into(),
+        chat_id: 0,
+    };
+    assert!(sm.push_notification(toast_first, 25_000));
+    assert_eq!(sm.active_notification.as_ref().unwrap().chat_id, 0);
+    assert!(sm.sync_unread_chat(item, 1));
+    assert_eq!(sm.active_notification.as_ref().unwrap().chat_id, 303);
+    assert!(sm.mark_chat_id_read(303, 26_000));
+    assert_eq!(sm.unread_chat_count(), 0);
 }
 
 // =========================================================================
@@ -892,6 +980,7 @@ fn tdlib_same_second_messages_have_unique_ids_and_media_captions() {
         KnownChat {
             title: "Rina".into(),
             is_private: true,
+            is_muted: false,
         },
     );
     let now = 1_700_000_000_i64;

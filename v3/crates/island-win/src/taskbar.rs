@@ -247,12 +247,38 @@ impl TaskbarManager {
         }
     }
 
-    /// Install a process panic hook that guarantees the Windows taskbar is restored on any panic.
+    /// Install a process panic hook that guarantees the Windows taskbar is restored on any panic
+    /// and writes a structured diagnostic entry to `%LOCALAPPDATA%\IslandNative\v3-crash.log`.
     pub fn install_panic_restore_hook() {
         let prev = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             Self::restore_global();
-            crate::log_err(&format!("PANIC: {}", info));
+            let thread_name = std::thread::current()
+                .name()
+                .unwrap_or("unnamed")
+                .to_string();
+            let loc = info
+                .location()
+                .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+                .unwrap_or_else(|| "unknown".into());
+            let entry = format!(
+                "[ts_ms={}] pid={} thread={} loc={} panic={}\r\n",
+                now_unix_ms(),
+                std::process::id(),
+                thread_name,
+                loc,
+                info
+            );
+            crate::log_err(&format!("PANIC ({} @ {}): {}", thread_name, loc, info));
+            let crash_path = crate::data_dir().join("v3-crash.log");
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&crash_path)
+            {
+                use std::io::Write;
+                let _ = f.write_all(entry.as_bytes());
+            }
             prev(info);
         }));
     }

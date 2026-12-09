@@ -65,13 +65,14 @@ use island_win::services::workspace_ops::{
     apply_snap_zone_to_hwnd, focus_agent_session_window, get_monitor_work_rect_for_point,
     is_snappable_user_window,
 };
-use island_win::services::{ServiceCommand, ServiceRuntime, WM_SERVICE_UPDATE};
+use island_win::services::{PendingNotifEvent, ServiceCommand, ServiceRuntime, WM_SERVICE_UPDATE};
 use island_win::system::{
-    activate_window_for_typing, get_cursor_pos_px, get_local_date_ymd, get_local_time_hhmm,
-    get_power_snapshot, get_primary_screen_info, get_system_idle_seconds, get_window_dpi_scale,
-    init_ui_thread_environment, is_foreground_fullscreen, is_left_mouse_button_down, is_v2_running,
-    now_unix_ms, read_clipboard_text, set_window_click_through, set_window_no_activate,
-    show_warning_box, to_wide, write_clipboard_text, SingleInstanceGuard,
+    activate_window_for_typing, ensure_window_topmost, get_cursor_pos_px, get_local_date_ymd,
+    get_local_time_hhmm, get_power_snapshot, get_primary_screen_info, get_system_idle_seconds,
+    get_window_dpi_scale, init_ui_thread_environment, is_foreground_fullscreen,
+    is_left_mouse_button_down, is_v2_running, is_window_demoted_or_occluded, now_unix_ms,
+    read_clipboard_text, set_window_click_through, set_window_no_activate, show_warning_box,
+    to_wide, write_clipboard_text, SingleInstanceGuard,
 };
 use island_win::taskbar::TaskbarManager;
 use island_win::tray::{
@@ -98,18 +99,16 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos,
-    GetMessagePos, GetMessageW, GetWindowLongPtrW, GetWindowLongW, IsWindowVisible, KillTimer,
-    LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW, SetTimer, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, TranslateMessage, CREATESTRUCTW, GWLP_USERDATA, GWL_EXSTYLE,
-    HWND_TOPMOST, IDC_ARROW, MA_ACTIVATE, MA_NOACTIVATE, MSG, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE,
-    WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ENDSESSION, WM_HOTKEY, WM_KEYDOWN,
-    WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEWHEEL, WM_MOVE,
-    WM_NCCALCSIZE, WM_NCCREATE, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SHOWWINDOW, WM_SIZE,
-    WM_STYLECHANGED, WM_STYLECHANGING, WM_TIMER, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING,
-    WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WTS_SESSION_LOGON,
-    WTS_SESSION_UNLOCK,
+    GetMessagePos, GetMessageW, GetWindowLongPtrW, IsWindowVisible, KillTimer, LoadCursorW,
+    PostMessageW, PostQuitMessage, RegisterClassExW, SetTimer, SetWindowLongPtrW, ShowWindow,
+    TranslateMessage, CREATESTRUCTW, GWLP_USERDATA, IDC_ARROW, MA_ACTIVATE, MA_NOACTIVATE, MSG,
+    SW_HIDE, SW_SHOWNOACTIVATE, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_CREATE,
+    WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ENDSESSION, WM_HOTKEY, WM_KEYDOWN, WM_KILLFOCUS,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEWHEEL, WM_MOVE, WM_NCCALCSIZE,
+    WM_NCCREATE, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SHOWWINDOW, WM_SIZE, WM_STYLECHANGED,
+    WM_STYLECHANGING, WM_TIMER, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WM_WTSSESSION_CHANGE,
+    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WTS_SESSION_LOGON, WTS_SESSION_UNLOCK,
 };
 
 const CANVAS_W_DIP: u32 = 540;
@@ -214,6 +213,7 @@ struct AppState {
     start_instant: Instant,
     last_anim_instant: Instant,
     last_slow_tick_ms: i64,
+    last_zorder_check_ms: i64,
     last_focus_tick_ms: i64,
     last_clock: String,
     last_fft_needed: bool,
@@ -250,6 +250,9 @@ impl AppState {
             false,
         );
         self.dirty = true;
+        if self.visible_on_screen && surf != IslandSurface::Tucked && !self.is_modal_active() {
+            ensure_window_topmost(self.hwnd);
+        }
         self.ensure_anim_timer();
         self.sync_service_hints();
     }
@@ -302,7 +305,12 @@ impl AppState {
             return;
         };
         let now_ms = now_unix_ms();
-        let (pending_notifs, pending_huds, pending_alerts, pending_reply_errors) = {
+        let (
+            pending_notif_events,
+            pending_huds,
+            pending_alerts,
+            pending_reply_errors,
+        ) = {
             let Ok(mut st) = svc.shared.lock() else {
                 return;
             };
@@ -347,7 +355,7 @@ impl AppState {
             }
 
             (
-                std::mem::take(&mut st.pending_notifs),
+                std::mem::take(&mut st.pending_notif_events),
                 std::mem::take(&mut st.pending_huds),
                 std::mem::take(&mut st.pending_alerts),
                 std::mem::take(&mut st.pending_reply_errors),
@@ -363,10 +371,24 @@ impl AppState {
         self.sm.set_approval_pending_at(self.view.active_approval.is_some(), now_ms);
 
         let mut notif_changed = false;
-        for n in pending_notifs {
-            if self.sm.push_notification(n, now_ms) {
-                notif_changed = true;
-                play_alert_chime(self.settings.sfx_enabled);
+        for ev in pending_notif_events {
+            match ev {
+                PendingNotifEvent::Live(n) => {
+                    if self.sm.push_notification(n, now_ms) {
+                        notif_changed = true;
+                        play_alert_chime(self.settings.sfx_enabled);
+                    }
+                }
+                PendingNotifEvent::UnreadSync { item, unread_count } => {
+                    if self.sm.sync_unread_chat(item, unread_count) {
+                        notif_changed = true;
+                    }
+                }
+                PendingNotifEvent::ChatRead(read_cid) => {
+                    if self.sm.mark_chat_id_read(read_cid, now_ms) {
+                        notif_changed = true;
+                    }
+                }
             }
         }
         for h in pending_huds {
@@ -530,7 +552,7 @@ impl AppState {
             unsafe {
                 let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
             }
-            ensure_notch_topmost(self.hwnd);
+            ensure_window_topmost(self.hwnd);
             self.visible_on_screen = true;
             island_win::log_info(&format!(
                 "Notch shown (surface={:?} x={} y={} dpi={:.2})",
@@ -1703,7 +1725,7 @@ impl AppState {
             if !self.benchmark_mode && self.settings.replace_taskbar {
                 self.taskbar.enforce_hidden_if_needed();
             }
-            // Self-heal Notch visibility & HWND_TOPMOST Z-order if externally hidden or demoted
+            // Self-heal Notch visibility & HWND_TOPMOST Z-order if externally hidden or occluded by another topmost window
             let should_be_visible_now =
                 self.settings.notch_visible && !self.fullscreen_hidden && !self.lock_screen.is_open();
             if should_be_visible_now && !self.hwnd.0.is_null() {
@@ -1711,8 +1733,13 @@ impl AppState {
                     if !IsWindowVisible(self.hwnd).as_bool() {
                         self.visible_on_screen = false;
                         self.dirty = true;
-                    } else if (GetWindowLongW(self.hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) == 0 {
-                        ensure_notch_topmost(self.hwnd);
+                    } else if !self.is_modal_active()
+                        && now_ms - self.last_zorder_check_ms >= 1_200
+                    {
+                        self.last_zorder_check_ms = now_ms;
+                        if is_window_demoted_or_occluded(self.hwnd) {
+                            ensure_window_topmost(self.hwnd);
+                        }
                     }
                 }
             }
@@ -1824,7 +1851,7 @@ impl AppState {
                     is_left_mouse_button_down(),
                 ) {
                     self.sm.untuck(now_ms);
-                    ensure_notch_topmost(self.hwnd);
+                    ensure_window_topmost(self.hwnd);
                     self.sync_target_shape();
                 }
             } else if should_auto_tuck_on_cursor_away(
@@ -3109,23 +3136,6 @@ impl AppState {
     }
 }
 
-fn ensure_notch_topmost(hwnd: HWND) {
-    if hwnd.0.is_null() {
-        return;
-    }
-    unsafe {
-        let _ = SetWindowPos(
-            hwnd,
-            HWND_TOPMOST,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-        );
-    }
-}
-
 unsafe extern "system" fn wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -3203,11 +3213,11 @@ unsafe extern "system" fn wnd_proc(
                     }
                 }
                 set_window_no_activate(hwnd, true);
-                ensure_notch_topmost(hwnd);
+                ensure_window_topmost(hwnd);
             }
         } else {
             set_window_no_activate(hwnd, true);
-            ensure_notch_topmost(hwnd);
+            ensure_window_topmost(hwnd);
         }
         return LRESULT(0);
     }
@@ -3775,6 +3785,7 @@ fn main() {
         start_instant: Instant::now(),
         last_anim_instant: Instant::now(),
         last_slow_tick_ms: 0,
+        last_zorder_check_ms: 0,
         last_focus_tick_ms: 0,
         last_clock: clk,
         last_fft_needed: false,

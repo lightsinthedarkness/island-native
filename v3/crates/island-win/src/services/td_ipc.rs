@@ -29,6 +29,14 @@ pub struct TdStatusSnapshot {
 pub enum TdIpcEvent {
     Status(TdStatusSnapshot),
     Message(NotificationItem),
+    UnreadSync {
+        item: NotificationItem,
+        unread_count: u32,
+    },
+    ChatRead {
+        chat_id: i64,
+    },
+    Diag(String),
     SendResult {
         chat_id: i64,
         ok: bool,
@@ -310,7 +318,9 @@ fn supervisor_loop(
                         }
                         let _ = event_tx.send(TdIpcEvent::Status(snap));
                     }
-                    Some("message") => {
+                    Some("message") | Some("unread_sync") => {
+                        let is_unread_sync =
+                            val.get("event").and_then(Value::as_str) == Some("unread_sync");
                         let item = NotificationItem {
                             id: val
                                 .get("id")
@@ -350,7 +360,28 @@ fn supervisor_loop(
                             chat_id: val.get("chat_id").and_then(Value::as_i64).unwrap_or(0),
                         };
                         if !item.message.trim().is_empty() {
-                            let _ = event_tx.send(TdIpcEvent::Message(item));
+                            if is_unread_sync {
+                                let unread_count = val
+                                    .get("unread_count")
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(1)
+                                    .clamp(1, u32::MAX as u64)
+                                    as u32;
+                                let _ = event_tx.send(TdIpcEvent::UnreadSync { item, unread_count });
+                            } else {
+                                let _ = event_tx.send(TdIpcEvent::Message(item));
+                            }
+                        }
+                    }
+                    Some("chat_read") => {
+                        let cid = val.get("chat_id").and_then(Value::as_i64).unwrap_or(0);
+                        if cid != 0 {
+                            let _ = event_tx.send(TdIpcEvent::ChatRead { chat_id: cid });
+                        }
+                    }
+                    Some("diag") => {
+                        if let Some(m) = val.get("msg").and_then(Value::as_str) {
+                            let _ = event_tx.send(TdIpcEvent::Diag(m.to_string()));
                         }
                     }
                     Some("send_result") => {

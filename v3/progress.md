@@ -494,3 +494,35 @@
   - `deploy.ps1 -SkipBuild`: deployed cleanly (`td\` intact 1 file, `v2\` rollback intact).
   - `--smoke-services` (Medium-IL deployed exe): `SMOKE_EXIT=0`, `SMOKE_FAILED=0`, `E2E_UI_CHECK: ok=true notes=[]`.
   - *Not interactively tested from isolated `exebox` shell*: live `WinSta0\Default` visual Notch rendering/untuck on user's desktop.
+
+## 2026-12-09 — Fix Missing Telegram Notifications in Notch Tray Inbox (All Unmuted Chats + Startup Unread Sync + Fullscreen False-Positive Fix)
+- **Root Causes Fixed:**
+  1. **Hard-coded TDLib filters dropping Bots, Channels, Groups, and `777000` (`island-core/src/parsers.rs`):** Replaced legacy private-only/anti-bot/anti-channel filters with Telegram's actual mute state (`is_muted` respecting both per-chat `mute_for` and scope defaults via `use_default_mute_for` + `updateScopeNotificationSettings`), accepting all unmuted Telegram chats (private, group, bot, channel, service `777000`, plus mentions in muted chats) and adding support for `messageVideoNote`, `messagePoll`, `messageCall`, `messageLocation`/`Venue`, `messageContact`, `messageStory`, `messageAnimatedEmoji`, `messageInvoice`.
+  2. **Pre-existing unread Telegram chats not synced into Tray `Inbox Chat` on startup (`island-tg/src/main.rs`, `td_ipc.rs`, `services/mod.rs`, `state_machine.rs`, `main.rs`):** Tracked per-chat `ChatScope`, `use_default_mute_for`, `mute_for`, `unread_count`, `unread_mention_count`, and `last_incoming` across `updateNewChat`, `updateChatLastMessage`, `updateChatReadInbox`, `updateChatUnreadMentionCount`, `updateChatNotificationSettings`, and `updateScopeNotificationSettings`. Emits silent `unread_sync` (populating `unread_inbox` + `notif_history` sorted newest-first without startup chime spam) and `chat_read` (clearing both `unread_inbox` and active `notif_queue` when read externally or muted). Unified `pending_notif_events: Vec<PendingNotifEvent>` preserves exact arrival order, and canonical `td_{cid}_{mid}` IDs prevent double-counting or duplicate bubbles.
+  3. **False-positive `fullscreen=true` hiding Notch during normal window use (`island-win/src/system.rs`):** Excluded Windows 11 shell overlays (`XamlExplorerHostIslandWindow`, `MultitaskingViewFrame`, `ForegroundStaging`, `TaskListThumbnailWnd`) and treated resizable/captioned windows (`WS_MAXIMIZE | WS_THICKFRAME | WS_CAPTION`) covering the reclaimed work area as normal windowed apps.
+- **Audit & Verification (Observed):**
+  - Independent `Telegram Unread Sync Reviewer` audit caught 4 High + 2 Medium + Low edge cases (TDLib `updateChatLastMessage`/scope mute tracking, `mark_chat_id_read` pruning `notif_queue`, `notif_history` timestamp sorting & `td_` ID canonicalization, chronological `PendingNotifEvent` queue, `active_notification.chat_id` backfill) — all fixed & regression-tested.
+  - `cargo test --workspace --release`: **39 passed; 0 failed**, **0 warnings**.
+  - `cargo build --workspace --release`: exit `0`, **0 warnings**.
+  - `deploy.ps1 -SkipBuild`: deployed cleanly (`td\` intact 1 file, `v2\` rollback intact).
+  - `--smoke-services`: `SMOKE_EXIT=0`, `SMOKE_FAILED=0`, `E2E_UI_CHECK: ok=true`.
+  - `IslandNativeTg.exe --probe-version`: `TG_PROBE_EXIT=0`, `TDLIB_PROBE_OK version=1.8.69`.
+  - *Not interactively tested from isolated `exebox` shell*: live `WinSta0\Default` rendering of Tray `Inbox Chat` & incoming Telegram Bot/Channel/Group notifications on primary desktop.
+- **Live Follow-Up Fix (2026-12-09 15:52):**
+  - Fixed two live bugs caught from `v3-app.log` (`15:45:47` `TDLib live msg chat_id=5040883001`):
+    1. `updateChatLastMessage` fired right after `updateNewMessage` while `track.unread_count == 0`, emitting a spurious `chat_read` that immediately dismissed the brand-new live notification out of `notif_queue` and `unread_inbox`. Fixed via `emit_unread_sync_if_eligible(..., allow_emit_read)` (`false` on `updateChatLastMessage`/`updateNewChat`/`updateChatUnreadMentionCount`; `true` only on `updateChatReadInbox(unread=0)` or newly muted chats) and incrementing `track.unread_count` + updating `track.last_incoming` on `updateNewMessage`.
+    2. Fixed `effective_is_muted` when `use_default_mute_for == true` to ignore stale `track.mute_for`, explicitly fetched `getScopeNotificationSettings` for all 3 scopes on `authorizationStateReady`, and added zero-PII `TdIpcEvent::Diag` logging for skipped `updateNewMessage` items (`chat_id`, `muted`, `age_s`, `ctype`). Added unit test `effective_is_muted_ignores_stale_mute_for_when_use_default_is_true`.
+  - Re-verified: `cargo test --workspace --release` (**40 passed; 0 failed**, 0 warnings), `cargo build --workspace --release` (exit `0`, 0 warnings), `deploy.ps1 -SkipBuild` (`td\` 1 file & `v2\` intact), `--smoke-services` (`SMOKE_EXIT=0`, `SMOKE_FAILED=0`, `E2E_UI_CHECK: ok=true`), `IslandNativeTg.exe --probe-version` (`TG_PROBE_EXIT=0`, `TDLIB_PROBE_OK version=1.8.69`).
+
+## 2026-12-09 — Arke-Inspired Roadmap Fase 1: Dock & Notch Z-Order Occlusion Self-Heal + Structured Crashlog
+- **Key Changes:**
+  - `island-win/src/system.rs`: Added shared `ensure_window_topmost(hwnd)` and `is_window_demoted_or_occluded(hwnd)` (checks `WS_EX_TOPMOST` bit + walks `GetWindow(GW_HWNDPREV)` up to 24 windows ignoring invisible, DWM-cloaked, non-overlapping, own `IslandNativeV3*`, IME/tooltip, and Win11 shell overlays).
+  - `island-win/src/taskbar.rs`: Upgraded `install_panic_restore_hook()` to write structured panic diagnostics (`ts_ms`, `pid`, `thread`, `loc`, `panic`) to `%LOCALAPPDATA%\IslandNative\v3-crash.log` alongside restoring the Windows Taskbar.
+  - `island-app/src/dock.rs`: Added periodic (`1.2s`) `IsWindowVisible` + `is_window_demoted_or_occluded` self-heal, `ensure_window_topmost` on show & wake from Peek/AutoHide, D2D `LayeredSurface` recreate-and-retry on `render_dirty_and_present` failure, one-shot `Dock shown`/`Dock hidden` logs, and `dock_wnd_proc` aliasing guard (`!matches!(msg, WM_LBUTTONUP | WM_RBUTTONUP)`).
+  - `island-app/src/main.rs`: Upgraded Notch Z-order check to use `is_window_demoted_or_occluded` (every `1.2s`) and `ensure_window_topmost` on active surface transitions in `sync_target_shape()`.
+- **Verification (Observed):**
+  - `cargo test --workspace --release`: **40 passed; 0 failed**, **0 warnings**.
+  - `cargo build --workspace --release`: exit `0`, **0 warnings**.
+  - `deploy.ps1 -SkipBuild`: deployed cleanly (`td\` intact 1 file, `v2\` rollback intact).
+  - `--smoke-services`: `SMOKE_EXIT=0`, `SMOKE_FAILED=0`, `E2E_UI_CHECK: ok=true`.
+  - *Not interactively tested from isolated `exebox` shell*: live `WinSta0\Default` Z-order recovery over overlapping topmost apps on primary desktop.

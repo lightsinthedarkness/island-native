@@ -164,52 +164,14 @@ pub fn parse_toast_xml(
 // 2. TDLib Incoming Private Message Filter (exact v2 parity)
 // ============================================================
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct KnownChat {
     pub title: String,
     pub is_private: bool,
+    pub is_muted: bool,
 }
 
-pub fn parse_tdlib_incoming_message(
-    msg: &Value,
-    known_chats: &HashMap<i64, KnownChat>,
-    now_unix_seconds: Option<i64>,
-) -> Option<NotificationItem> {
-    if msg.get("is_outgoing").and_then(Value::as_bool) == Some(true) {
-        return None;
-    }
-    let chat_id = msg.get("chat_id").and_then(Value::as_i64)?;
-    if msg.get("is_channel_post").and_then(Value::as_bool) == Some(true) {
-        return None;
-    }
-    if let (Some(now), Some(date)) = (now_unix_seconds, msg.get("date").and_then(Value::as_i64)) {
-        if date > 0 && (now - date).abs() > 120 {
-            return None;
-        }
-    }
-    let has_mention = msg
-        .get("contains_unread_mention")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let known = known_chats.get(&chat_id);
-    let is_private = match known {
-        Some(c) => c.is_private,
-        None => chat_id > 0,
-    };
-    if !is_private && !has_mention {
-        return None;
-    }
-    if chat_id == 777000 {
-        return None;
-    }
-    let title = known
-        .map(|c| c.title.as_str())
-        .unwrap_or("Telegram")
-        .to_string();
-    if is_bot_name(&title) {
-        return None;
-    }
-    let content = msg.get("content")?;
+pub fn extract_tdlib_message_text(content: &Value) -> Option<String> {
     let ctype = content.get("@type").and_then(Value::as_str)?;
     let caption = content
         .get("caption")
@@ -238,6 +200,7 @@ pub fn parse_tdlib_incoming_message(
                 format!("[Video] {}", caption)
             }
         }
+        "messageVideoNote" => "[Video Bulat]".to_string(),
         "messageDocument" => {
             if caption.is_empty() {
                 "[Dokumen]".to_string()
@@ -245,16 +208,99 @@ pub fn parse_tdlib_incoming_message(
                 format!("[Dokumen] {}", caption)
             }
         }
-        "messageAnimation" => "[GIF]".to_string(),
-        "messageAudio" => "[Audio]".to_string(),
+        "messageAnimation" => {
+            if caption.is_empty() {
+                "[GIF]".to_string()
+            } else {
+                format!("[GIF] {}", caption)
+            }
+        }
+        "messageAudio" => {
+            if caption.is_empty() {
+                "[Audio]".to_string()
+            } else {
+                format!("[Audio] {}", caption)
+            }
+        }
         "messageVoiceNote" => "[Pesan Suara]".to_string(),
         "messageSticker" => "[Stiker]".to_string(),
-        _ => return None,
+        "messageAnimatedEmoji" => content
+            .get("emoji")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| "[Emoji]".to_string()),
+        "messagePoll" => {
+            let q = content
+                .get("poll")
+                .and_then(|p| p.get("question"))
+                .and_then(|q| q.get("text").and_then(Value::as_str).or_else(|| q.as_str()))
+                .map(str::trim)
+                .unwrap_or("");
+            if q.is_empty() {
+                "[Polling]".to_string()
+            } else {
+                format!("[Polling] {}", q)
+            }
+        }
+        "messageCall" => "[Panggilan]".to_string(),
+        "messageLocation" | "messageVenue" => "[Lokasi]".to_string(),
+        "messageContact" => "[Kontak]".to_string(),
+        "messageStory" => "[Story]".to_string(),
+        "messageInvoice" => "[Tagihan]".to_string(),
+        _ => {
+            if !caption.is_empty() {
+                caption.to_string()
+            } else {
+                return None;
+            }
+        }
     };
     if text.trim().is_empty() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+/// Parse a live incoming TDLib `updateNewMessage` into a `NotificationItem`.
+/// Accepts all unmuted Telegram chats (private, group, bot, channel, and service),
+/// plus mentions inside muted chats. Only rejects outgoing, stale (>120s), and muted non-mention messages.
+pub fn parse_tdlib_incoming_message(
+    msg: &Value,
+    known_chats: &HashMap<i64, KnownChat>,
+    now_unix_seconds: Option<i64>,
+) -> Option<NotificationItem> {
+    if msg.get("is_outgoing").and_then(Value::as_bool) == Some(true) {
         return None;
     }
-    let ts_ms = now_unix_seconds.unwrap_or(0) * 1000;
+    let chat_id = msg.get("chat_id").and_then(Value::as_i64)?;
+    if let (Some(now), Some(date)) = (now_unix_seconds, msg.get("date").and_then(Value::as_i64)) {
+        if date > 0 && (now - date).abs() > 120 {
+            return None;
+        }
+    }
+    let has_mention = msg
+        .get("contains_unread_mention")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let known = known_chats.get(&chat_id);
+    if known.map(|c| c.is_muted).unwrap_or(false) && !has_mention {
+        return None;
+    }
+    let title = known
+        .map(|c| c.title.as_str())
+        .filter(|t| !t.trim().is_empty())
+        .unwrap_or("Telegram")
+        .to_string();
+    let content = msg.get("content")?;
+    let text = extract_tdlib_message_text(content)?;
+    let msg_date = msg.get("date").and_then(Value::as_i64).unwrap_or(0);
+    let ts_ms = if msg_date > 0 {
+        msg_date.saturating_mul(1000)
+    } else {
+        now_unix_seconds.unwrap_or(0).saturating_mul(1000)
+    };
     let msg_id = msg.get("id").and_then(Value::as_i64).unwrap_or(ts_ms);
     Some(NotificationItem {
         id: format!("td_{}_{}", chat_id, msg_id),
@@ -267,6 +313,70 @@ pub fn parse_tdlib_incoming_message(
         accent_hex: "#38BDF8".into(),
         chat_id,
     })
+}
+
+/// Parse a TDLib `chat` object (from `updateNewChat`) with an explicit effective mute flag
+/// (accounting for `use_default_mute_for` + `updateScopeNotificationSettings`).
+pub fn parse_tdlib_unread_chat_with_mute(
+    chat: &Value,
+    effective_is_muted: bool,
+) -> Option<(NotificationItem, u32)> {
+    let chat_id = chat.get("id").and_then(Value::as_i64)?;
+    let unread_count = chat
+        .get("unread_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        .min(u32::MAX as u64) as u32;
+    if unread_count == 0 {
+        return None;
+    }
+    let unread_mentions = chat
+        .get("unread_mention_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if effective_is_muted && unread_mentions == 0 {
+        return None;
+    }
+    let last_msg = chat.get("last_message")?;
+    if last_msg.get("is_outgoing").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
+    let content = last_msg.get("content")?;
+    let text = extract_tdlib_message_text(content)?;
+    let title = chat
+        .get("title")
+        .and_then(Value::as_str)
+        .filter(|t| !t.trim().is_empty())
+        .unwrap_or("Telegram")
+        .to_string();
+    let msg_date = last_msg.get("date").and_then(Value::as_i64).unwrap_or(0);
+    let ts_ms = msg_date.saturating_mul(1000);
+    let msg_id = last_msg.get("id").and_then(Value::as_i64).unwrap_or(ts_ms);
+    Some((
+        NotificationItem {
+            id: format!("td_{}_{}", chat_id, msg_id),
+            app_name: "Telegram".into(),
+            primary_app_id: "Telegram.TelegramDesktop".into(),
+            sender: title,
+            message: text,
+            timestamp_unix_ms: ts_ms,
+            is_chat: true,
+            accent_hex: "#38BDF8".into(),
+            chat_id,
+        },
+        unread_count,
+    ))
+}
+
+/// Parse a TDLib `chat` object using its inline `notification_settings.mute_for`.
+pub fn parse_tdlib_unread_chat(chat: &Value) -> Option<(NotificationItem, u32)> {
+    let is_muted = chat
+        .get("notification_settings")
+        .and_then(|ns| ns.get("mute_for"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0)
+        > 0;
+    parse_tdlib_unread_chat_with_mute(chat, is_muted)
 }
 
 // ============================================================

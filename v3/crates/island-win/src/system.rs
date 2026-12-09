@@ -3,6 +3,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::time::{SystemTime, UNIX_EPOCH};
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, POINT, RECT};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTOPRIMARY};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::Diagnostics::ToolHelp::{
@@ -30,12 +31,13 @@ use windows::Win32::UI::Shell::{
     SHQueryUserNotificationState, QUNS_RUNNING_D3D_FULL_SCREEN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindowLongW,
-    GetWindowRect, GetWindowThreadProcessId, MessageBoxW, PostMessageW, SetForegroundWindow,
-    SetWindowLongW, SetWindowPos, TrackPopupMenu, GWL_EXSTYLE, GWL_STYLE, HMENU, MB_ICONWARNING,
-    MB_OK, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    TRACK_POPUP_MENU_FLAGS, WM_NULL, WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TRANSPARENT, WS_MAXIMIZE, WS_THICKFRAME,
+    BringWindowToTop, GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindow,
+    GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible, MessageBoxW,
+    PostMessageW, SetForegroundWindow, SetWindowLongW, SetWindowPos, TrackPopupMenu, GWL_EXSTYLE,
+    GWL_STYLE, GW_HWNDPREV, HMENU, HWND_TOPMOST, MB_ICONWARNING, MB_OK, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, TRACK_POPUP_MENU_FLAGS, WM_NULL,
+    WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_MAXIMIZE,
+    WS_THICKFRAME,
 };
 
 pub fn to_wide(s: &str) -> Vec<u16> {
@@ -241,6 +243,100 @@ pub fn set_window_click_through(hwnd: HWND, click_through: bool) {
     }
 }
 
+/// Re-assert `HWND_TOPMOST` on an overlay window (Notch / Dock) without stealing focus or moving it.
+pub fn ensure_window_topmost(hwnd: HWND) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+
+fn rects_overlap(a: RECT, b: RECT) -> bool {
+    a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top
+}
+
+/// Returns `true` when `hwnd` lost its `WS_EX_TOPMOST` style OR an external visible uncloaked
+/// window currently overlaps it from above in the Z-order band.
+pub fn is_window_demoted_or_occluded(hwnd: HWND) -> bool {
+    if hwnd.0.is_null() {
+        return false;
+    }
+    unsafe {
+        if (GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) == 0 {
+            return true;
+        }
+        let mut my_rc = RECT::default();
+        if GetWindowRect(hwnd, &mut my_rc).is_err()
+            || my_rc.right <= my_rc.left
+            || my_rc.bottom <= my_rc.top
+        {
+            return false;
+        }
+        let mut cur = hwnd;
+        for _ in 0..24 {
+            let Ok(prev) = GetWindow(cur, GW_HWNDPREV) else {
+                break;
+            };
+            if prev.0.is_null() || prev == cur {
+                break;
+            }
+            cur = prev;
+            if !IsWindowVisible(cur).as_bool() {
+                continue;
+            }
+            let mut cloaked: u32 = 0;
+            let _ = DwmGetWindowAttribute(
+                cur,
+                DWMWA_CLOAKED,
+                &mut cloaked as *mut u32 as *mut _,
+                std::mem::size_of::<u32>() as u32,
+            );
+            if cloaked != 0 {
+                continue;
+            }
+            let mut rc = RECT::default();
+            if GetWindowRect(cur, &mut rc).is_err() || rc.right <= rc.left || rc.bottom <= rc.top {
+                continue;
+            }
+            if !rects_overlap(my_rc, rc) {
+                continue;
+            }
+            let mut cls_buf = [0u16; 128];
+            let clen = GetClassNameW(cur, &mut cls_buf);
+            let cls = String::from_utf16_lossy(&cls_buf[..clen.max(0) as usize]);
+            if cls.starts_with("IslandNativeV3")
+                || matches!(
+                    cls.as_str(),
+                    "tooltips_class32"
+                        | "IME"
+                        | "MSCTFIME UI"
+                        | "XamlExplorerHostIslandWindow"
+                        | "Windows.UI.Core.CoreWindow"
+                        | "MultitaskingViewFrame"
+                        | "ForegroundStaging"
+                        | "NotifyIconOverflowWindow"
+                        | "TopLevelWindowForOverflowXamlIsland"
+                        | "#32768"
+                )
+            {
+                continue;
+            }
+            return true;
+        }
+        false
+    }
+}
+
 pub fn set_window_no_activate(hwnd: HWND, no_activate: bool) {
     unsafe {
         let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) | WS_EX_TOOLWINDOW.0 as i32;
@@ -318,7 +414,8 @@ pub fn is_foreground_fullscreen(ignore_hwnd: HWND) -> bool {
         let mut cls_buf = [0u16; 128];
         let clen = GetClassNameW(fg, &mut cls_buf);
         let cls = String::from_utf16_lossy(&cls_buf[..clen.max(0) as usize]);
-        // Never treat Desktop wallpaper, Windows shell, or our own windows as fullscreen!
+        // Never treat Desktop wallpaper, Windows 11 shell overlays (Alt-Tab/Task View/Start),
+        // or our own windows as exclusive fullscreen!
         if matches!(
             cls.as_str(),
             "Progman"
@@ -326,6 +423,10 @@ pub fn is_foreground_fullscreen(ignore_hwnd: HWND) -> bool {
                 | "Shell_TrayWnd"
                 | "Shell_SecondaryTrayWnd"
                 | "Windows.UI.Core.CoreWindow"
+                | "XamlExplorerHostIslandWindow"
+                | "MultitaskingViewFrame"
+                | "ForegroundStaging"
+                | "TaskListThumbnailWnd"
                 | "NotifyIconOverflowWindow"
                 | "TopLevelWindowForOverflowXamlIsland"
         ) || cls.starts_with("IslandNativeV3")
@@ -333,11 +434,12 @@ pub fn is_foreground_fullscreen(ignore_hwnd: HWND) -> bool {
             return false;
         }
         let style = GetWindowLongW(fg, GWL_STYLE) as u32;
-        if (style & WS_MAXIMIZE.0) != 0 {
-            return false;
-        }
-        // Normal windowed apps with titlebar + resize border covering work area (when taskbar hidden) aren't exclusive fullscreen
-        if (style & WS_CAPTION.0) == WS_CAPTION.0 && (style & WS_THICKFRAME.0) != 0 {
+        // Maximized or resizable windowed apps (including custom-chrome Electron/Qt apps that drop
+        // WS_CAPTION while keeping WS_THICKFRAME to fill the reclaimed work area) are NOT exclusive fullscreen.
+        if (style & WS_MAXIMIZE.0) != 0
+            || (style & WS_THICKFRAME.0) != 0
+            || (style & WS_CAPTION.0) == WS_CAPTION.0
+        {
             return false;
         }
         let mut rc = RECT::default();

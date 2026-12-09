@@ -131,6 +131,8 @@ impl UniversalNotifWatcher {
                     && (x.timestamp_unix_ms - item.timestamp_unix_ms).abs() <= 5_000))
         });
         self.history.insert(0, item);
+        self.history
+            .sort_by(|a, b| b.timestamp_unix_ms.cmp(&a.timestamp_unix_ms));
         if self.history.len() > 40 {
             self.history.truncate(40);
         }

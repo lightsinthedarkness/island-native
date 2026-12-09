@@ -444,6 +444,135 @@ impl DynamicIslandStateMachine {
             .retain(|u| !same_conversation(&u.item, item));
     }
 
+    /// Silently sync an existing unread chat (e.g. TDLib startup `updateNewChat`) into `unread_inbox`
+    /// without interrupting the user with a live banner pop-up. Returns `true` if `unread_inbox` changed.
+    pub fn sync_unread_chat(&mut self, item: NotificationItem, unread_count: u32) -> bool {
+        if !item.is_chat || item.message.trim().is_empty() {
+            return false;
+        }
+        let count = unread_count.max(1);
+        // Already being shown in the live notification queue -> backfill chat_id (including active_notification), do not duplicate
+        if let Some(q) = self
+            .notif_queue
+            .iter_mut()
+            .find(|q| same_conversation(&q.item, &item))
+        {
+            let mut changed = false;
+            if item.chat_id != 0 && q.item.chat_id == 0 {
+                q.item.chat_id = item.chat_id;
+                changed = true;
+            }
+            if let Some(active) = &mut self.active_notification {
+                if same_conversation(active, &item) && item.chat_id != 0 && active.chat_id == 0 {
+                    active.chat_id = item.chat_id;
+                    changed = true;
+                }
+            }
+            return changed;
+        }
+
+        let incoming_hist = seed_chat_history(&item);
+        if let Some(pos) = self
+            .unread_inbox
+            .iter()
+            .position(|u| same_conversation(&u.item, &item))
+        {
+            let existing = &mut self.unread_inbox[pos];
+            let mut changed = false;
+            if item.chat_id != 0 && existing.item.chat_id == 0 {
+                existing.item.chat_id = item.chat_id;
+                changed = true;
+            }
+            if existing.item.sender.eq_ignore_ascii_case("Telegram")
+                && !item.sender.trim().is_empty()
+                && !item.sender.eq_ignore_ascii_case("Telegram")
+            {
+                existing.item.sender = item.sender.clone();
+                changed = true;
+            }
+            if existing.unread_count != count {
+                existing.unread_count = count;
+                changed = true;
+            }
+            if item.timestamp_unix_ms >= existing.item.timestamp_unix_ms
+                && (existing.item.message != item.message || existing.item.id != item.id)
+            {
+                existing.item.id = item.id;
+                existing.item.timestamp_unix_ms = item.timestamp_unix_ms;
+                existing.item.message = item.message;
+                push_chat_history_lines(&mut existing.history, &incoming_hist, true);
+                changed = true;
+            }
+            if changed {
+                self.unread_inbox
+                    .sort_by(|a, b| b.item.timestamp_unix_ms.cmp(&a.item.timestamp_unix_ms));
+            }
+            return changed;
+        }
+
+        self.unread_inbox.push(UnreadChatEntry {
+            item,
+            unread_count: count,
+            history: incoming_hist,
+        });
+        self.unread_inbox
+            .sort_by(|a, b| b.item.timestamp_unix_ms.cmp(&a.item.timestamp_unix_ms));
+        if self.unread_inbox.len() > MAX_UNREAD_INBOX {
+            self.unread_inbox.truncate(MAX_UNREAD_INBOX);
+        }
+        true
+    }
+
+    /// Clear a chat from BOTH `unread_inbox` and active `notif_queue` when marked read externally
+    /// (e.g. TDLib `updateChatReadInbox` or chat muted). Prevents already-read queued chats from
+    /// resurrecting into `unread_inbox` on timeout.
+    pub fn mark_chat_id_read(&mut self, chat_id: i64, now_ms: i64) -> bool {
+        if chat_id == 0 {
+            return false;
+        }
+        let before_inbox = self.unread_inbox.len();
+        self.unread_inbox.retain(|u| u.item.chat_id != chat_id);
+        let mut changed = self.unread_inbox.len() != before_inbox;
+
+        if let Some(q_pos) = self
+            .notif_queue
+            .iter()
+            .position(|q| q.item.chat_id == chat_id)
+        {
+            changed = true;
+            self.notif_queue.remove(q_pos);
+            if self.notif_queue.is_empty() {
+                self.active_notif_idx = 0;
+                self.chat_scroll_offset = 0;
+                self.active_notification = None;
+                self.notification_progress = 0.0;
+                if matches!(
+                    self.current_surface,
+                    IslandSurface::NotifExpanded | IslandSurface::NotifCompact
+                ) {
+                    self.recompute_base_surface(Some(NotchSpring::Dismiss));
+                }
+            } else if q_pos < self.active_notif_idx {
+                self.active_notif_idx = self.active_notif_idx.saturating_sub(1);
+            } else if q_pos == self.active_notif_idx {
+                let next_idx = self.active_notif_idx.min(self.notif_queue.len() - 1);
+                if !self.has_pending_approval
+                    && matches!(
+                        self.current_surface,
+                        IslandSurface::NotifExpanded | IslandSurface::NotifCompact
+                    )
+                {
+                    self.activate_queued_notification(next_idx, now_ms, NotchSpring::Collapse);
+                } else {
+                    self.active_notif_idx = next_idx;
+                    self.active_notification =
+                        self.notif_queue.get(next_idx).map(|q| q.item.clone());
+                }
+            }
+        }
+        changed
+    }
+
     pub fn mark_all_read(&mut self) {
         self.unread_inbox.clear();
     }
@@ -924,6 +1053,7 @@ impl DynamicIslandStateMachine {
         let mut item = item;
         let mut hist = preserved_history;
         let incoming_hist = seed_chat_history(&item);
+        let mut same_as_inbox_msg = false;
         if !bypass_dedupe && item.is_chat {
             if let Some(pos) = self
                 .unread_inbox
@@ -934,12 +1064,18 @@ impl DynamicIslandStateMachine {
                 if item.chat_id == 0 && old.item.chat_id != 0 {
                     item.chat_id = old.item.chat_id;
                 }
-                item.message = merge_chat_preview(&old.item.message, &item.message);
-                hist = old.history;
-                initial_burst = old.unread_count.saturating_add(1);
+                same_as_inbox_msg = !item.id.is_empty() && old.item.id == item.id;
+                if same_as_inbox_msg {
+                    hist = old.history;
+                    initial_burst = old.unread_count.max(1);
+                } else {
+                    item.message = merge_chat_preview(&old.item.message, &item.message);
+                    hist = old.history;
+                    initial_burst = old.unread_count.saturating_add(1);
+                }
             }
         }
-        if !bypass_dedupe || hist.is_empty() {
+        if (!bypass_dedupe && !same_as_inbox_msg) || hist.is_empty() {
             push_chat_history_lines(&mut hist, &incoming_hist, false);
         }
 
