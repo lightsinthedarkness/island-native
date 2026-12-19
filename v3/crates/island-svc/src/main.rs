@@ -424,5 +424,15 @@ fn handle_connection_overlapped(pipe: HANDLE, authorized_sid: &str, io_ev: HANDL
     if let Ok(mut json) = serde_json::to_string(&resp) {
         json.push('\n');
         unsafe { write_all_timeout(pipe, json.as_bytes(), io_ev, stop_ev, deadline) };
+        // Wait briefly (stop_ev-aware, bounded) for the client to drain the response and close its handle.
+        // Unlike blocking FlushFileBuffers, this cannot hang SCM shutdown on a stalled client.
+        let drain_deadline = Instant::now() + Duration::from_millis(500);
+        let mut drain_buf = [0u8; 64];
+        while !STOP_FLAG.load(Ordering::SeqCst) {
+            match unsafe { read_chunk_timeout(pipe, &mut drain_buf, io_ev, stop_ev, drain_deadline) } {
+                Some(n) if n > 0 => continue,
+                _ => break,
+            }
+        }
     }
 }
