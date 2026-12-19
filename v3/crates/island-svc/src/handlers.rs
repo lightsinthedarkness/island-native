@@ -2,10 +2,10 @@
 
 use crate::acl::to_wide;
 use island_core::ops_opt::{
-    classify_service_risk, classify_startup_risk, display_proc_stem, is_protected_process_name,
-    validate_run_value_name, validate_service_name, validate_task_path, validate_tcp_close,
-    RiskLevel, ServiceAction, ServiceItem, ServiceRunState, ServiceStartType, StartupSource,
-    TrimReport,
+    classify_service_risk, classify_startup_risk, display_proc_stem, extract_service_executable_path,
+    is_protected_process_name, validate_run_value_name, validate_service_name, validate_task_path,
+    validate_tcp_close, RiskLevel, ServiceAction, ServiceItem, ServiceRunState, ServiceStartType,
+    StartupSource, TrimReport,
 };
 use std::collections::HashSet;
 use std::ffi::c_void;
@@ -32,6 +32,7 @@ use windows::Win32::System::Registry::{
     HKEY, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_CREATE_KEY_DISPOSITION,
     REG_EXPAND_SZ, REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE,
 };
+use windows::Win32::Storage::FileSystem::GetLongPathNameW;
 use windows::Win32::System::Services::{
     ChangeServiceConfigW, CloseServiceHandle, ControlService, EnumServicesStatusExW,
     OpenSCManagerW, OpenServiceW, QueryServiceConfigW, QueryServiceStatus, StartServiceW,
@@ -103,6 +104,21 @@ fn query_image_name_from_handle(hproc: HANDLE) -> Option<String> {
         if stem.is_empty() { None } else { Some(stem) }
     } else {
         None
+    }
+}
+
+fn resolve_service_path_for_risk(binary_path: &str) -> String {
+    let exe = extract_service_executable_path(binary_path);
+    if exe.is_empty() {
+        return String::new();
+    }
+    let w_short = to_wide(exe);
+    let mut buf = vec![0u16; 1024];
+    let n = unsafe { GetLongPathNameW(PCWSTR(w_short.as_ptr()), Some(&mut buf)) };
+    if n > 0 && (n as usize) < buf.len() {
+        String::from_utf16_lossy(&buf[..n as usize])
+    } else {
+        exe.to_string()
     }
 }
 
@@ -209,7 +225,8 @@ pub fn list_services() -> Result<Vec<ServiceItem>, String> {
                 }
                 let _ = CloseServiceHandle(hsvc);
             }
-            let risk = classify_service_risk(&name, &binary_path);
+            let resolved_path = resolve_service_path_for_risk(&binary_path);
+            let risk = classify_service_risk(&name, &resolved_path);
             items.push(ServiceItem {
                 name,
                 display_name,
@@ -260,7 +277,8 @@ fn open_and_verify_mutable_service(scm: SC_HANDLE, name: &str, rights: u32) -> R
             return Err("Service kernel/filesystem driver ditolak".into());
         }
         let bin_path = pwstr_lossy_bounded(cfg.lpBinaryPathName.0, cfg_base, cfg_end);
-        if classify_service_risk(name, &bin_path) == RiskLevel::Blocked {
+        let resolved_path = resolve_service_path_for_risk(&bin_path);
+        if classify_service_risk(name, &resolved_path) == RiskLevel::Blocked {
             let _ = CloseServiceHandle(hsvc);
             return Err("Service sistem kritis ditolak".into());
         }

@@ -42,11 +42,58 @@ fn service_risk_and_whitelist_guards_block_critical_services() {
         RiskLevel::Caution
     );
     assert_eq!(
+        classify_service_risk("ekrnEpfw", r"C:\Program Files\ESET\ESET Security\ekrn.exe"),
+        RiskLevel::Blocked
+    );
+    assert_eq!(
+        classify_service_risk("efwd", r"C:\Program Files\ESET\ESET Security\efwd.exe"),
+        RiskLevel::Blocked
+    );
+    assert_eq!(
+        classify_service_risk("epfw", r"C:\Program Files\Other\helper.exe"),
+        RiskLevel::Blocked
+    );
+    // Isolated path-based blocks with unblocked service name, vendor folder variants, and double slashes
+    for blocked_path in [
+        r"C:\Program Files\ESET\ESET Security\helper.exe",
+        r"C:\Program Files\\Bitdefender Antivirus Free\vsserv.exe",
+        r"C:\Program Files (x86)\Kaspersky Lab\Kaspersky 21.3\avp21.exe",
+        r"C:\Program Files\Malwarebytes\Anti-Malware\helper.exe",
+        r"C:\Program Files\CrowdStrike\helper.exe",
+        r"C:\Program Files\Palo Alto Networks\GlobalProtect\helper.exe",
+        r"C:\Program Files\Tailscale\helper.exe",
+    ] {
+        assert_eq!(
+            classify_service_risk("CustomVendorHelper", blocked_path),
+            RiskLevel::Blocked,
+            "expected Blocked for {blocked_path}"
+        );
+    }
+    // Vendor token in CLI arguments must not cause a false-positive Blocked classification
+    assert_eq!(
+        classify_service_risk(
+            "CustomSyncTool",
+            r#""C:\Program Files\MyApp\sync.exe" --state C:\data\tailscale\app.conf"#
+        ),
+        RiskLevel::Caution
+    );
+    assert_eq!(
+        classify_service_risk("RtkBtManServ", r"C:\Windows\RtkBtManServ.exe"),
+        RiskLevel::Caution
+    );
+    assert_eq!(
+        classify_service_risk("AMD Crash Defender Service", r"C:\Windows\System32\DriverStore\amdfendrsr.exe"),
+        RiskLevel::Caution
+    );
+    assert_eq!(
         classify_service_risk("CustomUpdater", r"C:\Program Files\App\updater.exe"),
-        RiskLevel::Safe
+        RiskLevel::Caution
     );
 
     assert!(validate_service_name("DiagTrack").is_ok());
+    assert!(validate_service_name("ekrnEpfw").is_err());
+    assert!(validate_service_name("efwd").is_err());
+    assert!(validate_service_name("epfw").is_err());
     assert!(validate_service_name("wuauserv").is_err());
     assert!(validate_service_name("RpcSs").is_err());
     assert!(validate_service_name("tcpip").is_err());

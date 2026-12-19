@@ -1479,5 +1479,158 @@ pub fn run_all_surface_renders(out_dir: &Path) -> i32 {
             .is_ok();
     }
 
+    // 45..49: Ops Manager Window (5 tabs)
+    {
+        use island_core::ops_opt::{
+            FileLockItem, OpsRuntimeStatus, PortConnItem, PortProtocol, RiskLevel, RollbackEntry,
+            RollbackKind, ServiceItem, ServiceRunState, ServiceStartType, StartupItem,
+            StartupSource, TrimReport,
+        };
+        use island_win::ops_draw::{draw_ops_frame, OpsViewState, OPS_H_DIP, OPS_W_DIP};
+        let ops_hw = HardwareSnapshot {
+            cpu_load: 24.0,
+            ram_used_gb: 10.8,
+            ram_total_gb: 16.0,
+            disk_free_gb: 48.2,
+            disk_total_gb: 237.4,
+            ..Default::default()
+        };
+        let ops_status = OpsRuntimeStatus {
+            svc_installed: true,
+            svc_running: true,
+            svc_version: Some(1),
+            nt_sampler_active: true,
+            last_trim: Some(TrimReport {
+                timestamp_ms: 1766080000000,
+                processes_trimmed: 18,
+                processes_skipped: 94,
+                freed_mb: 642,
+                used_elevated: true,
+                automatic: false,
+            }),
+            last_message: "RAM Trim: 642 MB dilegakan (18 proses, skip 94)".into(),
+            last_error: false,
+            poll_interval_ms: 1500,
+        };
+        let startups = vec![
+            StartupItem {
+                id: "HKCU:Discord".into(),
+                name: "Discord".into(),
+                target: r"C:\Users\u\AppData\Local\Discord\Update.exe".into(),
+                source: StartupSource::HkcuRun,
+                enabled: true,
+                risk: RiskLevel::Safe,
+                key_ref: "Discord".into(),
+            },
+            StartupItem {
+                id: "HKLM:SecurityHealth".into(),
+                name: "SecurityHealth".into(),
+                target: r"C:\Windows\System32\SecurityHealthSystray.exe".into(),
+                source: StartupSource::HklmRun,
+                enabled: true,
+                risk: RiskLevel::Blocked,
+                key_ref: "SecurityHealth".into(),
+            },
+        ];
+        let services = vec![
+            ServiceItem {
+                name: "DiagTrack".into(),
+                display_name: "Connected User Experiences and Telemetry".into(),
+                state: ServiceRunState::Running,
+                start_type: ServiceStartType::Auto,
+                pid: 4960,
+                risk: RiskLevel::Safe,
+            },
+            ServiceItem {
+                name: "ekrnEpfw".into(),
+                display_name: "ESET Firewall Helper".into(),
+                state: ServiceRunState::Running,
+                start_type: ServiceStartType::Auto,
+                pid: 2884,
+                risk: RiskLevel::Blocked,
+            },
+            ServiceItem {
+                name: "RtkBtManServ".into(),
+                display_name: "Realtek Bluetooth Device Manager Service".into(),
+                state: ServiceRunState::Running,
+                start_type: ServiceStartType::Auto,
+                pid: 4992,
+                risk: RiskLevel::Caution,
+            },
+        ];
+        let locks = vec![FileLockItem {
+            pid: 12040,
+            process_name: "EXCEL".into(),
+            app_name: "Microsoft Excel".into(),
+            protected: false,
+        }];
+        let ports = vec![
+            PortConnItem {
+                protocol: PortProtocol::Tcp,
+                local_ip: "127.0.0.1".into(),
+                local_port: 8080,
+                remote_ip: "0.0.0.0".into(),
+                remote_port: 0,
+                state: "LISTEN".into(),
+                pid: 8820,
+                process_name: "node".into(),
+                protected: false,
+            },
+            PortConnItem {
+                protocol: PortProtocol::Tcp,
+                local_ip: "192.168.1.5".into(),
+                local_port: 54120,
+                remote_ip: "142.250.4.102".into(),
+                remote_port: 443,
+                state: "ESTABLISHED".into(),
+                pid: 9124,
+                process_name: "brave".into(),
+                protected: false,
+            },
+        ];
+        let rollbacks = vec![RollbackEntry {
+            id: "rb:DiagTrack".into(),
+            timestamp_ms: 1766080000000,
+            kind: RollbackKind::ServiceStartType,
+            target: "DiagTrack".into(),
+            display_name: "DiagTrack".into(),
+            previous_value: "Auto".into(),
+            new_value: "Manual".into(),
+            restored: false,
+        }];
+        let lock_in = TextInputState {
+            text: r"C:\data\laporan.xlsx".into(),
+            ..Default::default()
+        };
+        for (tab, fname) in [
+            (0usize, "v3-45-ops-overview.png"),
+            (1usize, "v3-46-ops-startup.png"),
+            (2usize, "v3-47-ops-services.png"),
+            (3usize, "v3-48-ops-filelock.png"),
+            (4usize, "v3-49-ops-ports.png"),
+        ] {
+            let v = OpsViewState {
+                active_tab: tab,
+                scroll_offset: 0,
+                confirm_key: None,
+                hardware: &ops_hw,
+                ops: &ops_status,
+                startup_items: &startups,
+                service_items: &services,
+                file_locks: &locks,
+                lock_error: "",
+                ports: &ports,
+                rollback_entries: &rollbacks,
+                input: &lock_in,
+                filter_text: "",
+            };
+            ok &= d2d
+                .render_to_png(&out_dir.join(fname), OPS_W_DIP, OPS_H_DIP, 1.5, |rt, ctx| {
+                    let _ = draw_ops_frame(rt, ctx, OPS_W_DIP as f32, OPS_H_DIP as f32, &settings, &v);
+                })
+                .is_ok();
+        }
+    }
+
     if ok { 0 } else { 9 }
 }

@@ -124,6 +124,9 @@ pub const BLOCKED_SERVICES: &[&str] = &[
     "pangps",
     "tailscale",
     "ekrn",
+    "ekrnepfw",
+    "efwd",
+    "epfw",
     "avp",
     "mbamservice",
     "csagent",
@@ -637,15 +640,54 @@ pub fn is_blocked_service_name(name: &str) -> bool {
     BLOCKED_SERVICES.iter().any(|&s| s.eq_ignore_ascii_case(&low))
 }
 
+/// Extract only the executable path portion from a Windows `lpBinaryPathName` string
+/// (excluding CLI arguments) so vendor checks cannot false-positive on argument text.
+pub fn extract_service_executable_path(binary_path: &str) -> &str {
+    let trimmed = binary_path.trim();
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        if let Some(end_q) = rest.find('"') {
+            return &rest[..end_q];
+        }
+        return rest;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    for ext in [".exe", ".sys", ".dll"] {
+        let mut search_from = 0;
+        while let Some(rel) = low[search_from..].find(ext) {
+            let end = search_from + rel + ext.len();
+            if end == trimmed.len() || trimmed.as_bytes()[end].is_ascii_whitespace() {
+                return &trimmed[..end];
+            }
+            search_from = end;
+        }
+    }
+    trimmed.split_whitespace().next().unwrap_or(trimmed)
+}
+
 fn normalize_windows_service_path(binary_path: &str) -> String {
-    let mut p = binary_path
+    let mut p = extract_service_executable_path(binary_path)
         .trim()
-        .trim_matches('"')
         .replace('/', "\\")
         .to_ascii_lowercase();
-    if let Some(rest) = p.strip_prefix(r"\??\") {
+    if let Some(rest) = p.strip_prefix(r"\\?\") {
+        p = rest.to_string();
+    } else if let Some(rest) = p.strip_prefix(r"\??\") {
         p = rest.to_string();
     }
+    let mut collapsed = String::with_capacity(p.len());
+    let mut prev_bs = false;
+    for ch in p.chars() {
+        if ch == '\\' {
+            if !prev_bs {
+                collapsed.push(ch);
+            }
+            prev_bs = true;
+        } else {
+            collapsed.push(ch);
+            prev_bs = false;
+        }
+    }
+    p = collapsed;
     if let Some(rest) = p.strip_prefix(r"%systemroot%\") {
         p = format!(r"c:\windows\{rest}");
     } else if let Some(rest) = p.strip_prefix(r"\systemroot\") {
@@ -654,6 +696,24 @@ fn normalize_windows_service_path(binary_path: &str) -> String {
         p = format!(r"c:\windows\system32\{rest}");
     }
     p
+}
+
+fn is_blocked_vendor_dir(dir: &str) -> bool {
+    const VENDORS: &[&str] = &[
+        "eset",
+        "bitdefender",
+        "kaspersky",
+        "malwarebytes",
+        "crowdstrike",
+        "palo alto networks",
+        "tailscale",
+    ];
+    VENDORS.iter().any(|&v| {
+        dir == v
+            || (dir.len() > v.len()
+                && dir.starts_with(v)
+                && matches!(dir.as_bytes()[v.len()], b' ' | b'-' | b'_'))
+    })
 }
 
 fn is_blocked_task_path(task_path_low: &str) -> bool {
@@ -673,9 +733,17 @@ pub fn classify_service_risk(name: &str, binary_path: &str) -> RiskLevel {
         return RiskLevel::Blocked;
     }
     let path_low = normalize_windows_service_path(binary_path);
+    let has_blocked_vendor_dir = {
+        let mut parts: Vec<&str> = path_low.split('\\').filter(|s| !s.is_empty()).collect();
+        if !parts.is_empty() {
+            parts.pop(); // exclude executable filename itself
+        }
+        parts.into_iter().any(is_blocked_vendor_dir)
+    };
     if path_low.contains(r"\windows\system32\drivers\")
         || path_low.contains(r"\windows\system32\lsass.exe")
         || path_low.contains(r"\windows defender\")
+        || has_blocked_vendor_dir
     {
         return RiskLevel::Blocked;
     }
@@ -688,11 +756,8 @@ pub fn classify_service_risk(name: &str, binary_path: &str) -> RiskLevel {
     if CAUTION_SERVICES.iter().any(|&s| s.eq_ignore_ascii_case(&low)) {
         return RiskLevel::Caution;
     }
-    if path_low.contains(r"\windows\system32\svchost.exe") {
-        RiskLevel::Caution
-    } else {
-        RiskLevel::Safe
-    }
+    // Fail-safe: unknown third-party or hardware/driver/app services default to Caution, never Safe.
+    RiskLevel::Caution
 }
 
 pub fn classify_startup_risk(source: StartupSource, name: &str, target: &str) -> RiskLevel {
