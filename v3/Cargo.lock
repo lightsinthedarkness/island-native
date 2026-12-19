@@ -23,6 +23,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "island-svc"
+version = "3.0.0"
+dependencies = [
+ "island-core",
+ "serde",
+ "serde_json",
+ "windows",
+]
+
+[[package]]
 name = "island-tg"
 version = "3.0.0"
 dependencies = [

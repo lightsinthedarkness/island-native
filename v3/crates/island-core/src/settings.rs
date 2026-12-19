@@ -209,6 +209,10 @@ pub struct AppSettings {
     pub pinned_note_paths: Vec<String>,
     pub custom_wallpaper_path: String,
     pub language: AppLanguage,
+    // v4.2 Argus-inspired clean-room Windows optimization settings (serde-defaulted)
+    pub ops_auto_trim_enabled: bool,
+    pub ops_ram_trim_threshold_pct: u8,
+    pub ops_ram_trim_cooldown_sec: u32,
 }
 
 impl Default for AppSettings {
@@ -270,6 +274,9 @@ impl Default for AppSettings {
             pinned_note_paths: Vec::new(),
             custom_wallpaper_path: String::new(),
             language: AppLanguage::Id,
+            ops_auto_trim_enabled: false,
+            ops_ram_trim_threshold_pct: crate::ops_opt::DEFAULT_RAM_TRIM_THRESHOLD_PCT,
+            ops_ram_trim_cooldown_sec: crate::ops_opt::DEFAULT_RAM_TRIM_COOLDOWN_SEC,
         }
     }
 }
@@ -323,6 +330,10 @@ impl AppSettings {
         if trimmed_wp.len() != self.custom_wallpaper_path.len() {
             self.custom_wallpaper_path = trimmed_wp.to_string();
         }
+        self.ops_ram_trim_threshold_pct =
+            crate::ops_opt::clamp_trim_threshold_pct(self.ops_ram_trim_threshold_pct);
+        self.ops_ram_trim_cooldown_sec =
+            crate::ops_opt::clamp_trim_cooldown_sec(self.ops_ram_trim_cooldown_sec);
     }
 
     /// Load v3 settings, migrating from v2-settings.json or legacy config.txt if v3 doesn't exist yet.

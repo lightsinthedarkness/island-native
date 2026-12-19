@@ -7,6 +7,7 @@ mod dock;
 mod launcher_ui;
 mod lock_screen;
 mod ocr_overlay;
+mod ops_ui;
 mod render_test;
 mod settings_ui;
 mod smoke_test;
@@ -19,6 +20,7 @@ use dock::{DockAction, DockController};
 use launcher_ui::{LauncherAction, LauncherWindowHost};
 use lock_screen::{LockScreenAction, LockScreenController};
 use ocr_overlay::OcrOverlayHost;
+use ops_ui::{OpsDataBundle, OpsManagerWindowHost, OpsWindowEvent};
 use settings_ui::{
     SettingsWindowEvent, SettingsWindowHost, TgLoginWindowEvent, TgLoginWindowHost,
 };
@@ -191,6 +193,14 @@ struct AppState {
     drag_active_zone: Option<island_core::SnapZoneKind>,
     drag_active_work: Option<island_core::ScreenRectI>,
     settings_win: Option<SettingsWindowHost>,
+    ops_win: Option<OpsManagerWindowHost>,
+    ops_status: island_core::ops_opt::OpsRuntimeStatus,
+    ops_startup_items: Vec<island_core::ops_opt::StartupItem>,
+    ops_service_items: Vec<island_core::ops_opt::ServiceItem>,
+    ops_file_locks: Vec<island_core::ops_opt::FileLockItem>,
+    ops_lock_error: String,
+    ops_ports: Vec<island_core::ops_opt::PortConnItem>,
+    ops_rollback_entries: Vec<island_core::ops_opt::RollbackEntry>,
     tg_login_win: Option<TgLoginWindowHost>,
     tiling: TilingManager,
     wallpaper_watcher: WallpaperAccentWatcher,
@@ -336,6 +346,14 @@ impl AppState {
             self.view.is_mic_active = st.privacy.is_mic_active;
             self.view.is_cam_active = st.privacy.is_cam_active;
             self.view.hardware = st.hardware.clone();
+            self.ops_status = st.ops_status.clone();
+            self.view.ops_svc_running = self.ops_status.svc_running;
+            self.ops_startup_items = st.ops_startup_items.clone();
+            self.ops_service_items = st.ops_service_items.clone();
+            self.ops_file_locks = st.ops_file_locks.clone();
+            self.ops_lock_error = st.ops_lock_error.clone();
+            self.ops_ports = st.ops_ports.clone();
+            self.ops_rollback_entries = st.ops_rollback_entries.clone();
             self.wifi_online = st.wifi_online;
             self.view.weather = st.weather.clone();
             if st.weather.available {
@@ -1010,6 +1028,20 @@ impl AppState {
         {
             play_click(self.settings.sfx_enabled);
             self.send_svc(ServiceCommand::CleanTempCache);
+            return;
+        }
+        if !self.hits.ctrl_trim_ram_btn.is_empty()
+            && self.hits.ctrl_trim_ram_btn.contains(x_dip, y_dip)
+        {
+            play_click(self.settings.sfx_enabled);
+            self.send_svc(ServiceCommand::TrimRamNow { automatic: false });
+            return;
+        }
+        if !self.hits.ctrl_open_ops_btn.is_empty()
+            && self.hits.ctrl_open_ops_btn.contains(x_dip, y_dip)
+        {
+            play_click(self.settings.sfx_enabled);
+            self.open_ops_window();
             return;
         }
         for &(tab_id, r) in &self.hits.hw_sub_tabs.clone() {
@@ -1773,10 +1805,12 @@ impl AppState {
                 let fs = is_foreground_fullscreen(self.hwnd);
                 if fs != self.fullscreen_hidden {
                     self.fullscreen_hidden = fs;
+                    self.send_svc(ServiceCommand::SetHiddenLowPower(fs));
                     self.dirty = true;
                 }
             } else if self.fullscreen_hidden {
                 self.fullscreen_hidden = false;
+                self.send_svc(ServiceCommand::SetHiddenLowPower(false));
                 self.dirty = true;
             }
 
@@ -2371,6 +2405,30 @@ impl AppState {
         self.settings_win = SettingsWindowHost::open(&self.d2d, &self.settings, &self.td_status);
     }
 
+    fn open_ops_window(&mut self) {
+        if let Some(ow) = &self.ops_win {
+            ow.focus();
+            return;
+        }
+        self.send_svc(ServiceCommand::UpdateOpsSettings {
+            auto_trim_enabled: self.settings.ops_auto_trim_enabled,
+            threshold_pct: self.settings.ops_ram_trim_threshold_pct,
+            cooldown_sec: self.settings.ops_ram_trim_cooldown_sec,
+        });
+        self.send_svc(ServiceCommand::SetOpsWindowOpen(true));
+        let bundle = OpsDataBundle {
+            hardware: &self.view.hardware,
+            ops: &self.ops_status,
+            startup_items: &self.ops_startup_items,
+            service_items: &self.ops_service_items,
+            file_locks: &self.ops_file_locks,
+            lock_error: &self.ops_lock_error,
+            ports: &self.ops_ports,
+            rollback_entries: &self.ops_rollback_entries,
+        };
+        self.ops_win = OpsManagerWindowHost::open(&self.d2d, &self.settings, &bundle);
+    }
+
     fn open_tg_login_window(&mut self) {
         if let Some(tw) = &self.tg_login_win {
             tw.focus();
@@ -2477,6 +2535,80 @@ impl AppState {
                     self.pending_td_dll_pick = Some(rx);
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {}
+            }
+        }
+
+        if let Some(mut ow) = self.ops_win.take() {
+            let bundle = OpsDataBundle {
+                hardware: &self.view.hardware,
+                ops: &self.ops_status,
+                startup_items: &self.ops_startup_items,
+                service_items: &self.ops_service_items,
+                file_locks: &self.ops_file_locks,
+                lock_error: &self.ops_lock_error,
+                ports: &self.ops_ports,
+                rollback_entries: &self.ops_rollback_entries,
+            };
+            let (events, closed) = ow.poll(&self.d2d, &mut self.settings, &bundle);
+            if closed {
+                self.send_svc(ServiceCommand::SetOpsWindowOpen(false));
+            } else {
+                ow.sync_data(&self.d2d, &self.settings, &bundle);
+                self.ops_win = Some(ow);
+            }
+            for ev in events {
+                match ev {
+                    OpsWindowEvent::SettingsChanged => {
+                        let _ = self.settings.save_to(&self.settings_path);
+                        self.send_svc(ServiceCommand::UpdateOpsSettings {
+                            auto_trim_enabled: self.settings.ops_auto_trim_enabled,
+                            threshold_pct: self.settings.ops_ram_trim_threshold_pct,
+                            cooldown_sec: self.settings.ops_ram_trim_cooldown_sec,
+                        });
+                    }
+                    OpsWindowEvent::RefreshAll => self.send_svc(ServiceCommand::RefreshOpsLists),
+                    OpsWindowEvent::TrimRamNow => {
+                        self.send_svc(ServiceCommand::TrimRamNow { automatic: false })
+                    }
+                    OpsWindowEvent::InstallService => {
+                        self.send_svc(ServiceCommand::InstallIslandService)
+                    }
+                    OpsWindowEvent::UninstallService => {
+                        self.send_svc(ServiceCommand::UninstallIslandService)
+                    }
+                    OpsWindowEvent::ToggleStartup(id) => {
+                        self.send_svc(ServiceCommand::ToggleStartupItem(id))
+                    }
+                    OpsWindowEvent::ToggleServiceRun(name) => {
+                        self.send_svc(ServiceCommand::ToggleServiceRun(name))
+                    }
+                    OpsWindowEvent::CycleServiceStart(name) => {
+                        self.send_svc(ServiceCommand::CycleServiceStart(name))
+                    }
+                    OpsWindowEvent::RestoreRollback(id) => {
+                        self.send_svc(ServiceCommand::RestoreRollbackEntry(id))
+                    }
+                    OpsWindowEvent::QueryFileLocks(p) => {
+                        self.send_svc(ServiceCommand::QueryFileLocks(p))
+                    }
+                    OpsWindowEvent::RefreshPorts(f) => {
+                        self.send_svc(ServiceCommand::RefreshPorts(f))
+                    }
+                    OpsWindowEvent::CloseTcpPort {
+                        local_ip,
+                        local_port,
+                        remote_ip,
+                        remote_port,
+                    } => self.send_svc(ServiceCommand::CloseTcpPort {
+                        local_ip,
+                        local_port,
+                        remote_ip,
+                        remote_port,
+                    }),
+                    OpsWindowEvent::KillProcessGroup(proc_name) => {
+                        self.send_svc(ServiceCommand::KillProcessGroup(proc_name))
+                    }
+                }
             }
         }
 
@@ -3413,6 +3545,11 @@ unsafe extern "system" fn wnd_proc(
                 state.benchmark_mode,
                 state.enable_tdlib,
             ));
+            state.send_svc(ServiceCommand::UpdateOpsSettings {
+                auto_trim_enabled: state.settings.ops_auto_trim_enabled,
+                threshold_pct: state.settings.ops_ram_trim_threshold_pct,
+                cooldown_sec: state.settings.ops_ram_trim_cooldown_sec,
+            });
             state.dock = DockController::create(&state.d2d, &state.settings);
             if !state.benchmark_mode {
                 state.desktop_widget = DesktopWidgetHost::create(&state.settings);
@@ -3782,6 +3919,7 @@ unsafe extern "system" fn wnd_proc(
             state.desktop_notes = None;
             state.desktop_widget = None;
             state.tg_login_win = None;
+            state.ops_win = None;
             state.settings_win = None;
             state.dock = None;
             state.services = None;
@@ -3942,6 +4080,14 @@ fn main() {
         drag_active_zone: None,
         drag_active_work: None,
         settings_win: None,
+        ops_win: None,
+        ops_status: island_core::ops_opt::OpsRuntimeStatus::default(),
+        ops_startup_items: Vec::new(),
+        ops_service_items: Vec::new(),
+        ops_file_locks: Vec::new(),
+        ops_lock_error: String::new(),
+        ops_ports: Vec::new(),
+        ops_rollback_entries: Vec::new(),
         tg_login_win: None,
         tiling: TilingManager::new(),
         wallpaper_watcher: WallpaperAccentWatcher::default(),

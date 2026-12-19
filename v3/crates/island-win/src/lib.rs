@@ -9,6 +9,7 @@ pub mod launcher_draw;
 pub mod lock_draw;
 pub mod notch_draw;
 pub mod notch_panels;
+pub mod ops_draw;
 pub mod services;
 pub mod settings_draw;
 pub mod system;

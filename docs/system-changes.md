@@ -64,3 +64,15 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\IslandNat
 ```
 
 Pass `-PurgeData` to also remove `%LOCALAPPDATA%\IslandNative` completely.
+
+---
+
+## 6. Optional Privileged Ops Service (`IslandNativeSvc`) & Rollback Snapshots
+
+Starting with the Argus-inspired optimization module (`docs/specs/SPEC-argus-optimization-v1.md`):
+
+- **Default:** `IslandNativeV3.exe` remains **100% unprivileged**. Non-admin features (`HKCU` Startup/Folder toggles, user-level threshold-gated RAM trim, NT API dynamic sampling, Restart Manager file locks, TCP/UDP port listing) work without installing any service.
+- **Rollback file:** `%LOCALAPPDATA%\IslandNative\v3-ops-rollback.json` records the previous state of every Startup/Task/Service mutation before applying it (fail-closed if unreadable/corrupt) so changes can be restored with 1 click.
+- **Opt-in Service (`v3\scripts\install-svc.ps1`):** Copies `IslandNativeSvc.exe` into `%ProgramFiles%\IslandNativeSvc\` (ACL: `SYSTEM:F`, `Administrators:F`, `Users:RX`), stores the authorized user SID at `HKLM\SOFTWARE\IslandNative\Service\AuthorizedSid`, and registers `IslandNativeSvc` (`start= demand`). It accepts **only** a strict versioned whitelist JSON-line protocol over `\\.\pipe\IslandNativeSvc-v1` (explicit SDDL DACL denying Network/Anonymous, `PIPE_REJECT_REMOTE_CLIENTS`, caller SID + integrity check, zero arbitrary shell execution).
+- **Clean Removal:** Run `powershell -NoProfile -ExecutionPolicy Bypass -File v3\scripts\uninstall-svc.ps1` (UAC) to stop/delete the service, remove `%ProgramFiles%\IslandNativeSvc\`, and clean `HKLM\SOFTWARE\IslandNative\Service`.
+

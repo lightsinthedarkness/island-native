@@ -5,12 +5,18 @@ pub mod hardware;
 pub mod http;
 pub mod launcher;
 pub mod media;
+pub mod nt_sampler;
 pub mod ocr_obsidian;
+pub mod ops_diag;
 pub mod ops_guard;
+pub mod ops_worker;
 pub mod privacy;
+pub mod services_mgr;
 pub mod sfx;
 pub mod shelf_share;
 pub mod sqlite_notif;
+pub mod startup_tasks;
+pub mod svc_ipc;
 pub mod td_ipc;
 pub mod tg_uia;
 pub mod tiling_wm;
@@ -33,6 +39,7 @@ use crate::services::ocr_obsidian::{
     append_obsidian_quick_note, capture_screen_region_bgra, recognize_bgra_with_winrt_ocr,
 };
 use crate::services::ops_guard::terminate_process_group;
+use crate::services::ops_worker::OpsController;
 use crate::services::privacy::{poll_privacy_consent, PrivacySnapshot};
 use crate::services::shelf_share::{LocalShareServer, ShelfClipboardStore};
 use crate::services::sqlite_notif::UniversalNotifWatcher;
@@ -47,6 +54,10 @@ use crate::services::workspace_ops::{
 use crate::system::{
     now_unix_ms, read_clipboard_image_png, read_clipboard_text, write_clipboard_image_from_png,
     write_clipboard_plain_text, write_clipboard_text,
+};
+use island_core::ops_opt::{
+    compute_hw_poll_ticks, should_auto_trim, FileLockItem, OpsRuntimeStatus, PortConnItem,
+    RollbackEntry, ServiceItem, StartupItem,
 };
 use island_core::state_machine::{DeviceAlertEvent, HudEvent, NotificationItem};
 use island_core::{
@@ -132,6 +143,31 @@ pub enum ServiceCommand {
     SaveObsidianNote(String),
     StripClipboardToPlainText,
     RestoreClipboardEntry(usize),
+    SetOpsWindowOpen(bool),
+    UpdateOpsSettings {
+        auto_trim_enabled: bool,
+        threshold_pct: u8,
+        cooldown_sec: u32,
+    },
+    TrimRamNow {
+        automatic: bool,
+    },
+    RefreshOpsLists,
+    ToggleStartupItem(String),
+    ToggleServiceRun(String),
+    CycleServiceStart(String),
+    RestoreRollbackEntry(String),
+    QueryFileLocks(String),
+    RefreshPorts(String),
+    CloseTcpPort {
+        local_ip: String,
+        local_port: u16,
+        remote_ip: String,
+        remote_port: u16,
+    },
+    InstallIslandService,
+    UninstallIslandService,
+    SetHiddenLowPower(bool),
     Shutdown,
 }
 
@@ -166,6 +202,13 @@ pub struct ServiceSharedState {
     pub mic_muted: bool,
     pub privacy: PrivacySnapshot,
     pub hardware: HardwareSnapshot,
+    pub ops_status: OpsRuntimeStatus,
+    pub ops_startup_items: Vec<StartupItem>,
+    pub ops_service_items: Vec<ServiceItem>,
+    pub ops_file_locks: Vec<FileLockItem>,
+    pub ops_lock_error: String,
+    pub ops_ports: Vec<PortConnItem>,
+    pub ops_rollback_entries: Vec<RollbackEntry>,
     pub wifi_online: bool,
     pub weather: WeatherSnapshot,
     pub todos: Vec<TodoItem>,
@@ -293,6 +336,7 @@ fn services_worker_loop(
     let mut media = MediaController::new();
     let mut audio_hud = AudioHudController::new();
     let mut hw = HardwareMonitor::new();
+    let mut ops = OpsController::load(&data_dir);
     let mut notif_watcher = UniversalNotifWatcher::new();
     let mut tg_uia = TelegramUiaScanner::new();
     let mut shelf = ShelfClipboardStore::load(&data_dir);
@@ -322,6 +366,8 @@ fn services_worker_loop(
             st.brightness_percent = audio_hud.brightness_percent;
             st.mic_muted = audio_hud.mic_muted;
             st.hardware = initial_hw;
+            st.ops_status = ops.status.clone();
+            st.ops_rollback_entries = ops.rollback_entries();
             st.wifi_online = hw.wifi_online;
             st.privacy = initial_priv;
             st.virtual_desktops = initial_vd;
@@ -914,6 +960,152 @@ fn services_worker_loop(
                         }
                     }
                 }
+                ServiceCommand::SetOpsWindowOpen(open) => {
+                    ops.ops_win_open = open;
+                    if open {
+                        ops.refresh_lists();
+                        let ports = ops.query_ports("");
+                        let rb = ops.rollback_entries();
+                        if let Ok(mut st) = shared.lock() {
+                            st.ops_status = ops.status.clone();
+                            st.ops_startup_items = ops.startup_items.clone();
+                            st.ops_service_items = ops.service_items.clone();
+                            st.ops_ports = ports;
+                            st.ops_rollback_entries = rb;
+                        }
+                        dirty = true;
+                    }
+                }
+                ServiceCommand::UpdateOpsSettings {
+                    auto_trim_enabled,
+                    threshold_pct,
+                    cooldown_sec,
+                } => {
+                    ops.auto_trim_enabled = auto_trim_enabled;
+                    ops.trim_threshold_pct = island_core::ops_opt::clamp_trim_threshold_pct(threshold_pct);
+                    ops.trim_cooldown_sec = island_core::ops_opt::clamp_trim_cooldown_sec(cooldown_sec);
+                }
+                ServiceCommand::TrimRamNow { automatic } => {
+                    let report = ops.run_trim(automatic);
+                    let h = hw.poll_hardware(hw_panel_open && hw_sub_tab == 0);
+                    let ts = report.timestamp_ms;
+                    if let Ok(mut st) = shared.lock() {
+                        st.hardware = h;
+                        st.ops_status = ops.status.clone();
+                        st.pending_alerts.push(DeviceAlertEvent {
+                            kind: island_core::state_machine::DeviceAlertKind::SystemGuard,
+                            title: format!("RAM Trim: {} MB dilegakan", report.freed_mb),
+                            subtitle: format!(
+                                "{} proses dirampingkan · skip {}",
+                                report.processes_trimmed, report.processes_skipped
+                            ),
+                            battery_percent: None,
+                            accent_hex: "#BF5AF2".into(),
+                            duration_seconds: 3.2,
+                            timestamp_ms: ts,
+                        });
+                    }
+                    dirty = true;
+                }
+                ServiceCommand::RefreshOpsLists => {
+                    ops.refresh_lists();
+                    let rb = ops.rollback_entries();
+                    if let Ok(mut st) = shared.lock() {
+                        st.ops_status = ops.status.clone();
+                        st.ops_startup_items = ops.startup_items.clone();
+                        st.ops_service_items = ops.service_items.clone();
+                        st.ops_rollback_entries = rb;
+                    }
+                    dirty = true;
+                }
+                ServiceCommand::ToggleStartupItem(id) => {
+                    ops.toggle_startup(&id);
+                    let rb = ops.rollback_entries();
+                    if let Ok(mut st) = shared.lock() {
+                        st.ops_status = ops.status.clone();
+                        st.ops_startup_items = ops.startup_items.clone();
+                        st.ops_rollback_entries = rb;
+                    }
+                    dirty = true;
+                }
+                ServiceCommand::ToggleServiceRun(name) => {
+                    ops.toggle_service_run(&name);
+                    let rb = ops.rollback_entries();
+                    if let Ok(mut st) = shared.lock() {
+                        st.ops_status = ops.status.clone();
+                        st.ops_service_items = ops.service_items.clone();
+                        st.ops_rollback_entries = rb;
+                    }
+                    dirty = true;
+                }
+                ServiceCommand::CycleServiceStart(name) => {
+                    ops.cycle_service_start(&name);
+                    let rb = ops.rollback_entries();
+                    if let Ok(mut st) = shared.lock() {
+                        st.ops_status = ops.status.clone();
+                        st.ops_service_items = ops.service_items.clone();
+                        st.ops_rollback_entries = rb;
+                    }
+                    dirty = true;
+                }
+                ServiceCommand::RestoreRollbackEntry(entry_id) => {
+                    ops.restore_entry(&entry_id);
+                    let rb = ops.rollback_entries();
+                    if let Ok(mut st) = shared.lock() {
+                        st.ops_status = ops.status.clone();
+                        st.ops_startup_items = ops.startup_items.clone();
+                        st.ops_service_items = ops.service_items.clone();
+                        st.ops_rollback_entries = rb;
+                    }
+                    dirty = true;
+                }
+                ServiceCommand::QueryFileLocks(path) => {
+                    let (locks, err) = ops.query_locks(&path);
+                    if let Ok(mut st) = shared.lock() {
+                        st.ops_status = ops.status.clone();
+                        st.ops_file_locks = locks;
+                        st.ops_lock_error = err;
+                    }
+                    dirty = true;
+                }
+                ServiceCommand::RefreshPorts(filter) => {
+                    let ports = ops.query_ports(&filter);
+                    if let Ok(mut st) = shared.lock() {
+                        st.ops_ports = ports;
+                    }
+                    dirty = true;
+                }
+                ServiceCommand::CloseTcpPort {
+                    local_ip,
+                    local_port,
+                    remote_ip,
+                    remote_port,
+                } => {
+                    ops.close_tcp(local_ip, local_port, remote_ip, remote_port);
+                    let ports = ops.query_ports("");
+                    if let Ok(mut st) = shared.lock() {
+                        st.ops_status = ops.status.clone();
+                        st.ops_ports = ports;
+                    }
+                    dirty = true;
+                }
+                ServiceCommand::InstallIslandService => {
+                    ops.trigger_svc_install(true);
+                    if let Ok(mut st) = shared.lock() {
+                        st.ops_status = ops.status.clone();
+                    }
+                    dirty = true;
+                }
+                ServiceCommand::UninstallIslandService => {
+                    ops.trigger_svc_install(false);
+                    if let Ok(mut st) = shared.lock() {
+                        st.ops_status = ops.status.clone();
+                    }
+                    dirty = true;
+                }
+                ServiceCommand::SetHiddenLowPower(hidden) => {
+                    ops.hidden_low_power = hidden;
+                }
             }
         }
 
@@ -1224,10 +1416,33 @@ fn services_worker_loop(
             }
         }
 
-        // Hardware poll: fast (1.5s) when Hardware panel is open, lazy (6s) when idle
-        let hw_interval = if hw_panel_open { 10 } else { 40 };
+        // Dynamic hardware poll cadence (1.5s active UI, 3s nearing auto-trim threshold, 6s idle, 12s hidden)
+        let hw_interval = compute_hw_poll_ticks(
+            hw_panel_open,
+            ops.ops_win_open,
+            ops.auto_trim_enabled,
+            hw.snapshot.ram_percent(),
+            ops.trim_threshold_pct,
+            ops.hidden_low_power,
+        );
+        ops.status.poll_interval_ms = hw_interval * 150;
         if tick % hw_interval == 0 {
             let snap = hw.poll_hardware(hw_panel_open && hw_sub_tab == 0);
+            let now_ms = now_unix_ms();
+            let auto_trim_report = if !benchmark_mode
+                && should_auto_trim(
+                    snap.ram_percent(),
+                    ops.trim_threshold_pct,
+                    ops.auto_trim_enabled,
+                    now_ms,
+                    ops.last_auto_trim_ms,
+                    ops.trim_cooldown_sec,
+                )
+            {
+                Some(ops.run_trim(true))
+            } else {
+                None
+            };
             let app_audio = if hw_panel_open && hw_sub_tab == 1 {
                 Some(sample_app_audio_sessions(5))
             } else {
@@ -1248,7 +1463,22 @@ fn services_worker_loop(
                 .unwrap_or(false);
             if let Ok(mut st) = shared.lock() {
                 st.hardware = snap;
+                st.ops_status = ops.status.clone();
                 st.wifi_online = hw.wifi_online;
+                if let Some(ref report) = auto_trim_report {
+                    st.pending_alerts.push(DeviceAlertEvent {
+                        kind: island_core::state_machine::DeviceAlertKind::SystemGuard,
+                        title: format!("Auto-Trim: {} MB dilegakan", report.freed_mb),
+                        subtitle: format!(
+                            "RAM melewati {}% · {} proses dirampingkan",
+                            ops.trim_threshold_pct, report.processes_trimmed
+                        ),
+                        battery_percent: None,
+                        accent_hex: "#BF5AF2".into(),
+                        duration_seconds: 3.4,
+                        timestamp_ms: report.timestamp_ms,
+                    });
+                }
                 if let Some(a) = app_audio {
                     st.app_audio_sessions = a;
                 }
@@ -1256,7 +1486,7 @@ fn services_worker_loop(
                     st.agent_sessions = ag;
                 }
             }
-            if hw_panel_open || vpn_changed {
+            if hw_panel_open || ops.ops_win_open || vpn_changed || auto_trim_report.is_some() {
                 dirty = true;
             }
         }

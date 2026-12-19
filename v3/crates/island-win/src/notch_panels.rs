@@ -451,6 +451,58 @@ pub fn draw_hardware_panel(
         sx += tw + 4.0;
     }
 
+    // Compact Argus-inspired Ops quick actions inside Control Center header
+    let trim_r = RectF::new(sx + 6.0, proc_card.top + 3.0, sx + 50.0, proc_card.top + 19.0);
+    let ops_r = RectF::new(trim_r.right + 4.0, proc_card.top + 3.0, trim_r.right + 56.0, proc_card.top + 19.0);
+    hits.ctrl_trim_ram_btn = trim_r;
+    hits.ctrl_open_ops_btn = ops_r;
+    fill_rounded_rect(rt, trim_r, 7.0, color_rgba(191, 90, 242, 0.20 * ca));
+    ctx.draw_text(
+        rt,
+        "Trim",
+        trim_r,
+        9.0,
+        true,
+        color_rgba(229, 198, 255, ca),
+        ALIGN_CENTER,
+        false,
+    );
+    fill_rounded_rect(
+        rt,
+        ops_r,
+        7.0,
+        if v.ops_svc_running {
+            color_rgba(48, 209, 88, 0.20 * ca)
+        } else {
+            color_rgba(56, 189, 248, 0.16 * ca)
+        },
+    );
+    fill_circle(
+        rt,
+        ops_r.left + 8.0,
+        ops_r.mid_y(),
+        2.3,
+        if v.ops_svc_running {
+            color_rgba(48, 209, 88, ca)
+        } else {
+            color_rgba(142, 142, 147, ca)
+        },
+    );
+    ctx.draw_text(
+        rt,
+        "Ops ↗",
+        RectF::new(ops_r.left + 12.0, ops_r.top, ops_r.right - 2.0, ops_r.bottom),
+        9.0,
+        true,
+        if v.ops_svc_running {
+            color_rgba(167, 243, 208, ca)
+        } else {
+            color_rgba(186, 230, 253, ca)
+        },
+        ALIGN_CENTER,
+        false,
+    );
+
     // Right side of header: Compact Virtual Desktops switcher (Desk 1/N  ◀  ▶  +)
     let vd_new = RectF::new(proc_card.right - 26.0, proc_card.top + 3.0, proc_card.right - 6.0, proc_card.top + 19.0);
     let vd_next = RectF::new(vd_new.left - 22.0, proc_card.top + 3.0, vd_new.left - 2.0, proc_card.top + 19.0);

@@ -9,6 +9,7 @@ pub mod geometry;
 pub mod i18n;
 pub mod launcher_index;
 pub mod motion;
+pub mod ops_opt;
 pub mod parsers;
 pub mod scene;
 pub mod settings;

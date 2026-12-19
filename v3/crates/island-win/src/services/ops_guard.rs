@@ -4,7 +4,7 @@ use island_core::launcher_index::{
     is_valid_ssh_alias, parse_ssh_config_hosts, IndexedRemote, RemoteKind,
 };
 use island_core::{ProcessRamItem, VpnStatusSnapshot};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::ffi::c_void;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -20,10 +20,7 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
-use windows::Win32::System::Threading::{
-    OpenProcess, TerminateProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
-};
+use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
 
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 
@@ -46,54 +43,10 @@ fn resolve_get_adapters_addresses() -> Option<GetAdaptersAddressesFn> {
     Some(unsafe { std::mem::transmute::<usize, GetAdaptersAddressesFn>(addr) })
 }
 
-const PROTECTED_PROCS: &[&str] = &[
-    "system",
-    "registry",
-    "memory compression",
-    "smss",
-    "csrss",
-    "wininit",
-    "winlogon",
-    "services",
-    "lsass",
-    "svchost",
-    "dwm",
-    "explorer",
-    "fontdrvhost",
-    "audiodg",
-    "sihost",
-    "taskhostw",
-    "ctfmon",
-    "ekrn",
-    "msmpeng",
-    "securityhealthservice",
-    "islandnative",
-    "islandnativev3",
-    "islandnativetg",
-];
-
-/// Extract display name from an executable path/name by stripping ONLY a trailing `.exe` (case-insensitive).
-/// Preserves dotted names such as `python3.12.exe` -> `python3.12`.
-pub fn display_proc_stem(image_name: &str) -> String {
-    let fname = Path::new(image_name)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(image_name)
-        .trim();
-    if fname.len() > 4 && fname.as_bytes()[fname.len() - 4..].eq_ignore_ascii_case(b".exe") {
-        fname[..fname.len() - 4].to_string()
-    } else {
-        fname.to_string()
-    }
-}
-
-pub fn normalize_proc_stem(image_name: &str) -> String {
-    display_proc_stem(image_name).to_ascii_lowercase()
-}
+pub use island_core::ops_opt::{display_proc_stem, normalize_proc_stem};
 
 pub fn is_protected_process(image_name: &str) -> bool {
-    let stem = normalize_proc_stem(image_name);
-    PROTECTED_PROCS.iter().any(|&p| p == stem)
+    island_core::ops_opt::is_protected_process_name(image_name)
 }
 
 fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
@@ -227,102 +180,10 @@ unsafe fn pwstr_to_string(ptr: *const u16) -> String {
     String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
 }
 
-/// Sample Top-N process groups by WorkingSet RAM (pure Win32 Toolhelp32 + K32GetProcessMemoryInfo).
-/// Intended to be called lazily when the Hardware Panel is visible.
+/// Sample Top-N process groups by WorkingSet RAM via direct `ntdll!NtQuerySystemInformation`
+/// (with automatic Toolhelp32 fallback).
 pub fn sample_top_ram_processes(limit: usize) -> Vec<ProcessRamItem> {
-    if limit == 0 {
-        return Vec::new();
-    }
-    struct Acc {
-        display_name: String,
-        heaviest_pid: u32,
-        heaviest_bytes: u64,
-        total_bytes: u64,
-        count: u32,
-    }
-    let mut grouped: HashMap<String, Acc> = HashMap::new();
-
-    unsafe {
-        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
-            return Vec::new();
-        };
-        let mut pe = PROCESSENTRY32W {
-            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
-            ..Default::default()
-        };
-        if Process32FirstW(snap, &mut pe).is_ok() {
-            loop {
-                let pid = pe.th32ProcessID;
-                if pid > 4 {
-                    let end = pe
-                        .szExeFile
-                        .iter()
-                        .position(|&c| c == 0)
-                        .unwrap_or(pe.szExeFile.len());
-                    let exe_name = String::from_utf16_lossy(&pe.szExeFile[..end]);
-                    let display = display_proc_stem(&exe_name);
-                    if !display.is_empty() {
-                        if let Ok(hproc) =
-                            OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
-                        {
-                            let mut pmc = PROCESS_MEMORY_COUNTERS {
-                                cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
-                                ..Default::default()
-                            };
-                            let ok = K32GetProcessMemoryInfo(
-                                hproc,
-                                &mut pmc,
-                                std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
-                            )
-                            .as_bool();
-                            let _ = CloseHandle(hproc);
-                            if ok && pmc.WorkingSetSize > 0 {
-                                let ws = pmc.WorkingSetSize as u64;
-                                let key = display.to_ascii_lowercase();
-                                let entry = grouped.entry(key).or_insert_with(|| Acc {
-                                    display_name: display,
-                                    heaviest_pid: pid,
-                                    heaviest_bytes: ws,
-                                    total_bytes: 0,
-                                    count: 0,
-                                });
-                                entry.total_bytes = entry.total_bytes.saturating_add(ws);
-                                entry.count = entry.count.saturating_add(1);
-                                if ws > entry.heaviest_bytes {
-                                    entry.heaviest_bytes = ws;
-                                    entry.heaviest_pid = pid;
-                                }
-                            }
-                        }
-                    }
-                }
-                if Process32NextW(snap, &mut pe).is_err() {
-                    break;
-                }
-            }
-        }
-        let _ = CloseHandle(snap);
-    }
-
-    let mut out: Vec<ProcessRamItem> = grouped
-        .into_values()
-        .map(|a| {
-            let ram_mb = ((a.total_bytes as f64) / (1024.0 * 1024.0)).round() as u32;
-            let protected = is_protected_process(&a.display_name);
-            ProcessRamItem {
-                pid: a.heaviest_pid,
-                name: a.display_name,
-                instance_count: a.count,
-                ram_mb,
-                protected,
-            }
-        })
-        .filter(|p| p.ram_mb >= 16)
-        .collect();
-
-    out.sort_by(|a, b| b.ram_mb.cmp(&a.ram_mb).then_with(|| a.name.cmp(&b.name)));
-    out.truncate(limit);
-    out
+    crate::services::nt_sampler::sample_top_ram_processes_nt(limit).0
 }
 
 /// Safely terminate all non-protected processes matching `image_stem` (case-insensitive).
