@@ -39,6 +39,7 @@ obj/
 *.tmp
 *.old
 *.mp4
+smoke-report.txt
 
 # === OS & Editor Junk ===
 Thumbs.db

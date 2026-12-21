@@ -307,7 +307,7 @@ fn draw_overview_tab(
     let cw = (pr.width() - card_gap * 2.0) / 3.0;
     let cy = 54.0_f32;
     let ram_sub = format!("{:.1} / {:.0} GB", hw.ram_used_gb, hw.ram_total_gb);
-    let disk_sub = format!("/{:.0} GB {}", hw.disk_total_gb, lang.tr("kosong", "free"));
+    let disk_sub = format!("{} {:.0} GB {}", lang.tr("dari", "of"), hw.disk_total_gb, lang.tr("kosong", "free"));
     let cards = [
         ("CPU", format!("{:.0}%", hw.cpu_load), lang.tr("Beban Sistem", "System Load"), "#0A84FF"),
         (
@@ -337,7 +337,7 @@ fn draw_overview_tab(
     fill_rounded_rect(rt, trim_card, 12.0, color_rgba(32, 32, 36, 1.0));
     ctx.draw_text(
         rt,
-        lang.tr("RAM Working-Set Trim (Berambang Aman)", "RAM Working-Set Trim (Threshold-Gated)"),
+        lang.tr("RAM Working-Set Trim (Ambang Aman)", "RAM Working-Set Trim (Threshold-Gated)"),
         RectF::new(trim_card.left + 14.0, trim_card.top + 10.0, trim_card.right - 180.0, trim_card.top + 30.0),
         13.0,
         true,
